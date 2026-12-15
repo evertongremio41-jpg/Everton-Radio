@@ -1,0 +1,20 @@
+{
+  "adminEmail": "luissilva0238472@gmail.com",
+  "adminPasswordHash": "09f4d7473fa9422522458e9d4f999112:8bfefca3a516c7645f537c2e6c6e6b369b422ad79a35ca618629e107406472a90125e632467260206da7722a8c767785aa96b759a8e5db8aea525c8b433cb391",
+  "commercial": {
+    "planTitle": "Plano Dupla · 2 Aparelhos",
+    "planPrice": "R$ 29,90/mês",
+    "trialDays": 4,
+    "minDevices": 2,
+    "familyMaxDevices": 5,
+    "familyBasePrice": 29.9,
+    "familyExtraPrice": 10,
+    "enterprisePerDevicePrice": 16.9,
+    "whatsappNumber": "",
+    "pixKey": "c2671494-20e8-479f-bf27-662fad69b3fa",
+    "merchantName": "EVERTON RADIO",
+    "merchantCity": "BRASIL",
+    "paymentNote": "Após o pagamento, envie seu e-mail cadastrado para liberar os 2 aparelhos."
+  },
+  "accounts": []
+}

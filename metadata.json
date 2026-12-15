@@ -1,0 +1,6 @@
+{
+  "name": "Everton",
+  "description": "Transceptor de voz Push-to-Talk em tempo real com operação contínua em segundo plano, áudio cristalino e canais instantâneos.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
