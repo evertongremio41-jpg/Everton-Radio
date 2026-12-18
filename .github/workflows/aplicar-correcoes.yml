@@ -1,0 +1,987 @@
+name: Aplicar correções
+
+# 1) Se o repositório estiver na versão com login Google/Firestore, volta para o último
+#    commit com login por e-mail e senha (arquivos de .github são preservados).
+# 2) Aplica: login que não cai, pessoas sem aprovação do admin, notificações no APK,
+#    dados no Firestore pelo servidor e aviso no Telegram.
+# Se algum trecho não for encontrado, NADA é alterado e o log mostra qual foi.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/aplicar-correcoes.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  aplicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Voltar para a versão com e-mail e senha
+        run: |
+          if [ -f src/services/firestoreRadio.ts ]; then
+            SHA=""
+            for c in $(git rev-list HEAD); do
+              if ! git cat-file -e "$c:src/services/firestoreRadio.ts" 2>/dev/null; then
+                SHA="$c"
+                break
+              fi
+            done
+            if [ -z "$SHA" ]; then
+              echo "Não encontrei no histórico uma versão sem Firebase. Me avise e eu refaço do zero."
+              exit 1
+            fi
+            echo "Voltando para a versão $SHA"
+            git diff --name-only --diff-filter=A "$SHA" HEAD | grep -v '^\.github/' | xargs -r git rm -f -q
+            git checkout "$SHA" -- .
+            git checkout HEAD -- .github
+          else
+            echo "Já está na versão com e-mail e senha."
+          fi
+
+      - name: Aplicar correções
+        run: |
+          cat > /tmp/aplicar.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Aplica as correções no repositório Everton-Radio.
+
+          Roda dentro do GitHub Actions. Se qualquer trecho não for encontrado,
+          NADA é alterado e o log mostra exatamente qual trecho falhou.
+          É seguro rodar de novo: trechos já aplicados são pulados.
+          """
+          import json
+          import pathlib
+          import re
+          import sys
+
+          RAIZ = pathlib.Path('.')
+          erros = []
+          arquivos = []
+
+
+          def ler(caminho):
+              return (RAIZ / caminho).read_text(encoding='utf-8').replace('\r\n', '\n')
+
+
+          class Arq:
+              def __init__(self, caminho):
+                  self.caminho = caminho
+                  self.texto = ler(caminho)
+                  arquivos.append(self)
+
+              def trocar(self, antigo, novo, marca=None):
+                  if marca and marca in self.texto:
+                      print(f'  ja aplicado em {self.caminho}: {marca[:50]!r}')
+                      return
+                  n = self.texto.count(antigo)
+                  if n != 1:
+                      erros.append(f'{self.caminho}: trecho achado {n}x (esperado 1): {antigo[:80]!r}')
+                      return
+                  self.texto = self.texto.replace(antigo, novo)
+
+              def regex(self, padrao, novo, marca=None):
+                  if marca and marca in self.texto:
+                      print(f'  ja aplicado em {self.caminho}: {marca[:50]!r}')
+                      return
+                  achados = list(re.finditer(padrao, self.texto, re.S))
+                  if len(achados) != 1:
+                      erros.append(f'{self.caminho}: regex achou {len(achados)}x (esperado 1): {padrao[:80]!r}')
+                      return
+                  m = achados[0]
+                  texto_novo = novo(m) if callable(novo) else novo
+                  self.texto = self.texto[:m.start()] + texto_novo + self.texto[m.end():]
+
+              def entre(self, inicio, fim, novo, marca=None):
+                  if marca and marca in self.texto:
+                      print(f'  ja aplicado em {self.caminho}: {marca[:50]!r}')
+                      return
+                  i = self.texto.find(inicio)
+                  j = self.texto.find(fim, i + 1) if i >= 0 else -1
+                  if i < 0 or j < 0:
+                      erros.append(f'{self.caminho}: nao achei o bloco {inicio[:50]!r} ... {fim[:50]!r}')
+                      return
+                  self.texto = self.texto[:i] + novo + self.texto[j:]
+
+
+          # ---------------------------------------------------------------------------
+          # Trava de seguranca: este pacote foi feito para a versao com login por e-mail e senha
+          # ---------------------------------------------------------------------------
+          if (RAIZ / 'src' / 'services' / 'firestoreRadio.ts').exists():
+              print('PARADO: este repositorio esta na versao com login Google + Firestore.')
+              print('Este pacote so se aplica a versao anterior (login por e-mail e senha).')
+              print('Volte o repositorio ao commit anterior e rode de novo. Nada foi alterado.')
+              sys.exit(1)
+
+          # ---------------------------------------------------------------------------
+          # Arquivos novos
+          # ---------------------------------------------------------------------------
+          NOVOS = {}
+
+          NOVOS['storage.ts'] = r'''import fs from 'fs';
+          import path from 'path';
+          import {cert, getApps, initializeApp} from 'firebase-admin/app';
+          import {getFirestore, type Firestore} from 'firebase-admin/firestore';
+
+          export type DocName = 'store' | 'channels' | 'secret';
+
+          const DATA_DIR = path.resolve(process.cwd(), 'data');
+          const COLECAO = 'everton_radio';
+          const ARQUIVOS: Record<DocName, string> = {
+            store: 'store.json',
+            channels: 'channels.json',
+            secret: 'session-secret.txt',
+          };
+
+          let firestore: Firestore | null = null;
+          export let storageMode: 'firestore' | 'arquivo' = 'arquivo';
+
+          const pendentes = new Map<DocName, string>();
+          let gravando = false;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+
+          function dormir(ms: number) {
+            return new Promise((resolve) => setTimeout(resolve, ms));
+          }
+
+          async function lerDoc(nome: DocName): Promise<string | null> {
+            if (firestore) {
+              const snap = await firestore.collection(COLECAO).doc(nome).get();
+              if (!snap.exists) return null;
+              const dados = snap.data() as {json?: string} | undefined;
+              return typeof dados?.json === 'string' ? dados.json : null;
+            }
+            try {
+              const arquivo = path.join(DATA_DIR, ARQUIVOS[nome]);
+              return fs.existsSync(arquivo) ? fs.readFileSync(arquivo, 'utf8') : null;
+            } catch {
+              return null;
+            }
+          }
+
+          async function gravarDoc(nome: DocName, json: string) {
+            if (firestore) {
+              await firestore.collection(COLECAO).doc(nome).set({json, atualizadoEm: Date.now()});
+              return;
+            }
+            if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, {recursive: true});
+            fs.writeFileSync(path.join(DATA_DIR, ARQUIVOS[nome]), json, 'utf8');
+          }
+
+          export async function initStorage() {
+            const bruto = process.env.FIREBASE_SERVICE_ACCOUNT?.trim();
+            if (bruto) {
+              try {
+                const cred = JSON.parse(bruto) as Record<string, unknown>;
+                if (typeof cred.private_key === 'string') {
+                  cred.private_key = cred.private_key.replace(/\\n/g, '\n');
+                }
+                if (getApps().length === 0) {
+                  initializeApp({credential: cert(cred as Parameters<typeof cert>[0])});
+                }
+                firestore = getFirestore();
+                storageMode = 'firestore';
+                console.log('[storage] Dados guardados no Firestore.');
+              } catch (e) {
+                console.error('[storage] FIREBASE_SERVICE_ACCOUNT invalido (cole o JSON inteiro da chave):', e);
+              }
+            }
+            if (!firestore) {
+              console.warn(
+                '[storage] ATENCAO: usando arquivos locais. Em hospedagem sem disco os dados SOMEM quando o servidor reinicia. Configure FIREBASE_SERVICE_ACCOUNT.'
+              );
+            }
+            try {
+              return {
+                store: await lerDoc('store'),
+                channels: await lerDoc('channels'),
+                secret: await lerDoc('secret'),
+              };
+            } catch (e) {
+              console.error(
+                '[storage] Nao consegui ler o Firestore. Confira se o Firestore Database foi criado no projeto e se a chave e desse projeto.',
+                e
+              );
+              throw e;
+            }
+          }
+
+          async function descarregar() {
+            if (gravando) return;
+            gravando = true;
+            try {
+              while (pendentes.size > 0) {
+                const [nome, json] = pendentes.entries().next().value as [DocName, string];
+                pendentes.delete(nome);
+                try {
+                  await gravarDoc(nome, json);
+                } catch (e) {
+                  console.error(`[storage] Falha ao gravar "${nome}":`, e);
+                  if (!pendentes.has(nome)) pendentes.set(nome, json);
+                  await dormir(3000);
+                }
+              }
+            } finally {
+              gravando = false;
+            }
+          }
+
+          /** Grava em segundo plano; varias alteracoes seguidas viram uma unica gravacao. */
+          export function persist(nome: DocName, json: string) {
+            pendentes.set(nome, json);
+            if (!timer) {
+              timer = setTimeout(() => {
+                timer = null;
+                void descarregar();
+              }, 1500);
+            }
+          }
+
+          export async function aguardarGravacoes() {
+            if (timer) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            const limite = Date.now() + 8000;
+            while ((pendentes.size > 0 || gravando) && Date.now() < limite) {
+              void descarregar();
+              await dormir(100);
+            }
+          }
+
+          for (const sinal of ['SIGTERM', 'SIGINT'] as const) {
+            process.once(sinal, () => {
+              void aguardarGravacoes().finally(() => process.exit(0));
+            });
+          }
+          '''
+
+          NOVOS['notify.ts'] = r'''const recentes = new Map<string, number>();
+
+          /** Avisa o administrador no Telegram. O token fica so no servidor (variaveis de ambiente). */
+          export function notifyAdmin(texto: string, chaveUnica?: string, janelaMs = 60 * 60 * 1000) {
+            const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+            const chat = process.env.TELEGRAM_CHAT_ID?.trim();
+            if (!token || !chat) return;
+            if (chaveUnica) {
+              const ultimo = recentes.get(chaveUnica) || 0;
+              if (Date.now() - ultimo < janelaMs) return;
+              recentes.set(chaveUnica, Date.now());
+            }
+            fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({chat_id: chat, text: texto}),
+            }).catch(() => {});
+          }
+          '''
+
+          NOVOS['render.yaml'] = r'''services:
+            - type: web
+              name: everton-radio
+              runtime: node
+              plan: free
+              buildCommand: npm install --include=dev && npm run build
+              startCommand: npm start
+              healthCheckPath: /api/health
+              envVars:
+                - key: NODE_VERSION
+                  value: "22"
+                - key: SESSION_SECRET
+                  sync: false
+                - key: ADMIN_PASSCODE
+                  sync: false
+                - key: FIREBASE_SERVICE_ACCOUNT
+                  sync: false
+                - key: TELEGRAM_BOT_TOKEN
+                  sync: false
+                - key: TELEGRAM_CHAT_ID
+                  sync: false
+          '''
+
+          # ---------------------------------------------------------------------------
+          # package.json
+          # ---------------------------------------------------------------------------
+          print('> package.json')
+          pkg_texto = ler('package.json')
+          pkg = json.loads(pkg_texto)
+          deps = pkg.setdefault('dependencies', {})
+          dev = pkg.setdefault('devDependencies', {})
+          if 'tsx' in dev:
+              deps['tsx'] = dev.pop('tsx')
+          deps.setdefault('tsx', '^4.21.0')
+          deps.setdefault('firebase-admin', '^13.0.0')
+          pkg['engines'] = {'node': '>=20'}
+          PACKAGE_NOVO = json.dumps(pkg, indent=2, ensure_ascii=False) + '\n'
+
+          # ---------------------------------------------------------------------------
+          # server.ts
+          # ---------------------------------------------------------------------------
+          print('> server.ts')
+          s = Arq('server.ts')
+
+          s.trocar(
+              "import {calculatePlanQuote, formatBRL, type PlanTier} from './src/utils/pricing.ts';",
+              "import {calculatePlanQuote, formatBRL, type PlanTier} from './src/utils/pricing.ts';\n"
+              "import {initStorage, persist} from './storage.ts';\n"
+              "import {notifyAdmin} from './notify.ts';",
+              marca="from './storage.ts'",
+          )
+
+          s.trocar(
+              "const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');",
+              "let SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';",
+              marca="let SESSION_SECRET",
+          )
+
+          s.trocar(
+              "  isPrimary?: boolean;",
+              "  isPrimary?: boolean;\n  person?: string;\n  revoked?: boolean;",
+              marca="revoked?: boolean;",
+          )
+
+          s.regex(
+              r"function loadStore\(\) \{\s*try \{\s*if \(!fs\.existsSync\(STORE_FILE\)\) \{\s*saveStore\(\);\s*return;\s*\}\s*const raw = fs\.readFileSync\(STORE_FILE, 'utf8'\);",
+              "function loadStore(raw: string | null) {\n  try {\n    if (!raw) {\n      saveStore();\n      return;\n    }",
+              marca="function loadStore(raw: string | null)",
+          )
+
+          s.trocar(
+              "fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), 'utf8');",
+              "persist('store', JSON.stringify(store, null, 2));",
+              marca="persist('store'",
+          )
+
+          s.regex(
+              r"function loadPersistedChannels\(\) \{\s*try \{\s*if \(!fs\.existsSync\(CHANNELS_FILE\)\) \{\s*seedDefaultChannels\(\);\s*savePersistedChannels\(\);\s*return;\s*\}\s*const raw = fs\.readFileSync\(CHANNELS_FILE, 'utf8'\);",
+              "function loadPersistedChannels(raw: string | null) {\n  try {\n    if (!raw) {\n      seedDefaultChannels();\n      savePersistedChannels();\n      return;\n    }",
+              marca="function loadPersistedChannels(raw: string | null)",
+          )
+
+          s.trocar(
+              "fs.writeFileSync(CHANNELS_FILE, JSON.stringify(persistable, null, 2), 'utf8');",
+              "persist('channels', JSON.stringify(persistable, null, 2));",
+              marca="persist('channels'",
+          )
+
+          NOVA_REGISTRO = r'''function registerAccountDevice(
+            account: StoredAccount,
+            deviceId: string,
+            deviceLabel: string
+          ):
+            | {ok: true}
+            | {ok: false; code: 'DEVICE_LIMIT' | 'DEVICE_PENDING' | 'INVALID_DEVICE'; reason: string} {
+            const cleanId = deviceId.trim().slice(0, 64);
+            const cleanLabel = (deviceLabel || 'Aparelho').trim().slice(0, 48);
+            if (!cleanId) {
+              return {ok: false, code: 'INVALID_DEVICE', reason: 'Identificador de aparelho inválido.'};
+            }
+            const agora = Date.now();
+            const existing = account.devices.find((d) => d.deviceId === cleanId);
+            if (existing) {
+              const visto = existing.lastSeenAt;
+              const rotuloAntes = existing.label;
+              const aprovadoAntes = existing.approved;
+              existing.lastSeenAt = agora;
+              existing.label = cleanLabel;
+              if (!existing.approved && !existing.revoked) {
+                const approvedCount = account.devices.filter((d) => d.approved).length;
+                if (approvedCount < account.maxDevices) existing.approved = true;
+              }
+              if (
+                rotuloAntes !== cleanLabel ||
+                aprovadoAntes !== existing.approved ||
+                agora - visto > 60000
+              ) {
+                saveStore();
+              }
+              if (!existing.approved) {
+                return {
+                  ok: false,
+                  code: 'DEVICE_PENDING',
+                  reason: existing.revoked
+                    ? 'O acesso deste aparelho foi pausado pelo administrador. Fale com o suporte para liberar.'
+                    : 'Este aparelho ainda não foi liberado. Fale com o suporte para liberar.',
+                };
+              }
+              return {ok: true};
+            }
+            if (account.devices.length >= account.maxDevices) {
+              notifyAdmin(
+                `📱 Aparelho acima do limite no Everton Radio\n${account.name} (${account.email})\nLimite: ${account.maxDevices} aparelhos`,
+                `limite_${account.id}`
+              );
+              return {
+                ok: false,
+                code: 'DEVICE_LIMIT',
+                reason: `Todas as ${account.maxDevices} vagas da conta estão em uso. Remova um aparelho que não usa mais para liberar este, ou aumente o limite do plano.`,
+              };
+            }
+            const isFirst = account.devices.length === 0;
+            account.devices.push({
+              deviceId: cleanId,
+              label: cleanLabel,
+              approved: true,
+              isPrimary: isFirst,
+              lastSeenAt: agora,
+            });
+            saveStore();
+            return {ok: true};
+          }
+
+          '''
+          s.entre(
+              "function registerAccountDevice(",
+              "function seedDefaultChannels() {",
+              NOVA_REGISTRO,
+              marca="agora - visto > 60000",
+          )
+
+          s.regex(
+              r"\nloadStore\(\);\s*loadPersistedChannels\(\);\n",
+              "\nconst initialData = await initStorage();\n"
+              "loadStore(initialData.store);\n"
+              "loadPersistedChannels(initialData.channels);\n"
+              "if (!SESSION_SECRET) {\n"
+              "  SESSION_SECRET = initialData.secret?.trim() || '';\n"
+              "  if (!SESSION_SECRET) {\n"
+              "    SESSION_SECRET = crypto.randomBytes(32).toString('hex');\n"
+              "    persist('secret', SESSION_SECRET);\n"
+              "  }\n"
+              "}\n",
+              marca="await initStorage()",
+          )
+
+          s.trocar(
+              "    devices: account.devices,",
+              "    devices: account.devices.map((d) => ({\n"
+              "      ...d,\n"
+              "      online: Array.from(clients.values()).some(\n"
+              "        (c) => c.authenticated && c.accountId === account.id && c.deviceId === d.deviceId\n"
+              "      ),\n"
+              "    })),",
+              marca="online: Array.from(clients.values())",
+          )
+
+          s.regex(
+              r"if \(callsign\) \{\s*peer\.callsign = callsign;\s*\}",
+              lambda m: m.group(0)
+              + "\n          if (callsign && peer.accountId && peer.deviceId) {\n"
+              "            const contaPessoa = store.accounts.find((a) => a.id === peer.accountId);\n"
+              "            const aparelhoPessoa = contaPessoa?.devices.find((d) => d.deviceId === peer.deviceId);\n"
+              "            if (aparelhoPessoa && aparelhoPessoa.person !== callsign) {\n"
+              "              aparelhoPessoa.person = callsign;\n"
+              "              saveStore();\n"
+              "            }\n"
+              "          }",
+              marca="aparelhoPessoa",
+          )
+
+          s.trocar("dev.approved = false;", "dev.approved = false;\n    dev.revoked = true;", marca="dev.revoked = true;")
+          s.trocar("dev.approved = true;", "dev.approved = true;\n    dev.revoked = false;", marca="dev.revoked = false;")
+
+          s.regex(
+              r"store\.accounts\.push\(newAccount\);\s*saveStore\(\);",
+              lambda m: m.group(0)
+              + "\n    notifyAdmin(\n"
+              "      `🆕 Novo cadastro no Everton Radio\\n${name}\\n${email}${phone ? '\\n' + phone : ''}`\n"
+              "    );",
+              marca="Novo cadastro no Everton Radio",
+          )
+
+          s.trocar(
+              "store.payments.unshift(payment);",
+              "store.payments.unshift(payment);\n"
+              "    notifyAdmin(\n"
+              "      `💰 PIX informado no Everton Radio\\n${account.name} (${account.email})\\n${quote.planName} · ${formatBRL(quote.monthlyPrice)}`\n"
+              "    );",
+              marca="PIX informado no Everton Radio",
+          )
+
+          s.trocar("const PORT = 3000;", "const PORT = Number(process.env.PORT) || 3000;", marca="process.env.PORT")
+
+          # ---------------------------------------------------------------------------
+          # src/App.tsx
+          # ---------------------------------------------------------------------------
+          print('> src/App.tsx')
+          a = Arq('src/App.tsx')
+
+          a.trocar(
+              "const STORAGE_DEVICE_ID_KEY = 'everton_radio_device_id';",
+              r'''const STORAGE_DEVICE_ID_KEY = 'everton_radio_device_id';
+          const STORAGE_TOKEN_KEY = 'everton_radio_token';
+
+          function readSavedToken(): string {
+            try {
+              return localStorage.getItem(STORAGE_TOKEN_KEY) || '';
+            } catch {
+              return '';
+            }
+          }
+
+          function saveToken(token: string) {
+            try {
+              if (token) localStorage.setItem(STORAGE_TOKEN_KEY, token);
+              else localStorage.removeItem(STORAGE_TOKEN_KEY);
+            } catch {
+              // ignore
+            }
+          }''',
+              marca="function readSavedToken",
+          )
+
+          a.trocar(
+              "const [userToken, setUserToken] = useState<string>('');",
+              "const [userToken, setUserToken] = useState<string>(readSavedToken);",
+              marca="useState<string>(readSavedToken)",
+          )
+
+          a.trocar(
+              "const [wsConnected, setWsConnected] = useState(false);",
+              "const [wsConnected, setWsConnected] = useState(false);\n  const [wsEpoch, setWsEpoch] = useState(0);",
+              marca="const [wsEpoch, setWsEpoch]",
+          )
+
+          a.trocar(
+              "const wsRef = useRef<WebSocket | null>(null);",
+              "const wsRef = useRef<WebSocket | null>(null);\n  const lastAuthRequiredRef = useRef(0);",
+              marca="lastAuthRequiredRef = useRef",
+          )
+
+          a.trocar(
+              "if (!res.ok) {",
+              "if (!res.ok) {\n          if (res.status !== 401) return; // erro temporário do servidor: mantém o login",
+              marca="erro temporário do servidor",
+          )
+
+          a.regex(
+              r"(setAccount\(null\);\s*setUserToken\(''\);)(\s*return;\s*\}\s*const data)",
+              lambda m: m.group(1) + "\n          saveToken('');" + m.group(2),
+              marca="saveToken('');\n          return;",
+          )
+
+          a.regex(
+              r"setUserToken\(data\.token\);\s*setAccount\(data\.account\);",
+              lambda m: "saveToken(data.token);\n        " + m.group(0),
+              marca="saveToken(data.token);",
+          )
+
+          a.regex(
+              r"setUserToken\(''\);\s*setDeviceLimitError\(null\);",
+              lambda m: "setUserToken('');\n    saveToken('');\n    setDeviceLimitError(null);",
+              marca="saveToken('');\n    setDeviceLimitError(null);",
+          )
+
+          a.regex(
+              r"case 'auth:required': \{\s*setAccount\(null\);\s*setUserToken\(''\);\s*break;\s*\}",
+              "case 'auth:required': {\n"
+              "            const agoraAuth = Date.now();\n"
+              "            if (agoraAuth - lastAuthRequiredRef.current > 4000) {\n"
+              "              lastAuthRequiredRef.current = agoraAuth;\n"
+              "              void refreshSession();\n"
+              "              setWsEpoch((e) => e + 1);\n"
+              "            }\n"
+              "            break;\n"
+              "          }",
+              marca="lastAuthRequiredRef.current = agoraAuth",
+          )
+
+          a.regex(
+              r"onAuthenticated=\{\(token, acc, comm, devErr, devCode\) => \{\s*setUserToken\(token\);",
+              "onAuthenticated={(token, acc, comm, devErr, devCode) => {\n          saveToken(token);\n          setUserToken(token);",
+              marca="saveToken(token);",
+          )
+
+          a.trocar(
+              "}, [isAccountActive, userToken, deviceId, deviceLabel, persistPinLocally, refreshSession, showToast]);",
+              "}, [isAccountActive, userToken, wsEpoch, deviceId, deviceLabel, persistPinLocally, refreshSession, showToast]);",
+              marca="userToken, wsEpoch, deviceId",
+          )
+
+          a.regex(
+              r"useEffect\(\(\) => \{\s*void refreshSession\(\);\s*\}, \[refreshSession\]\);",
+              lambda m: m.group(0)
+              + r'''
+
+            // Há token salvo mas o servidor ainda não respondeu (reiniciando/acordando): tenta de novo sozinho
+            useEffect(() => {
+              if (account || !userToken || authLoading) return;
+              const t = window.setInterval(() => {
+                void refreshSession();
+              }, 3000);
+              return () => window.clearInterval(t);
+            }, [account, userToken, authLoading, refreshSession]);
+
+            // Ao voltar do segundo plano: confere a sessão e reconecta o rádio na hora
+            useEffect(() => {
+              const onVisible = () => {
+                if (document.visibilityState !== 'visible') return;
+                void refreshSession();
+                const ws = wsRef.current;
+                if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+                  setWsEpoch((e) => e + 1);
+                }
+              };
+              document.addEventListener('visibilitychange', onVisible);
+              return () => document.removeEventListener('visibilitychange', onVisible);
+            }, [refreshSession]);''',
+              marca="Há token salvo mas o servidor",
+          )
+
+          a.regex(
+              r"// Route 2: Account Required Gate[^\n]*\n\s*if \(!account\) \{",
+              lambda m: r'''// Há login salvo, mas o servidor ainda não respondeu: não manda para a tela de login
+            if (!account && userToken) {
+              return (
+                <div className="flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-[#0B0F14] px-6 text-center text-sm text-slate-300">
+                  <p>Reconectando ao Everton Radio...</p>
+                  <p className="text-xs text-slate-500">
+                    O servidor pode levar alguns segundos para acordar.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      saveToken('');
+                      setUserToken('');
+                    }}
+                    className="rounded-lg border border-white/10 bg-[#121821] px-4 py-2 text-xs font-medium text-slate-200 cursor-pointer"
+                  >
+                    Entrar com outra conta
+                  </button>
+                </div>
+              );
+            }
+
+            '''
+              + m.group(0),
+              marca="Reconectando ao Everton Radio",
+          )
+
+          a.regex(
+              r"notificationPermission:\s*typeof window !== 'undefined' && 'Notification' in window\s*\?\s*Notification\.permission\s*:\s*'unsupported',",
+              "notificationPermission: engine?.notificationPermission ?? 'unsupported',",
+              marca="engine?.notificationPermission",
+          )
+
+          a.regex(
+              r"'Aparelho substituído[^']*'",
+              "'Não foi possível liberar este aparelho. Confira o limite.'",
+              marca="Não foi possível liberar este aparelho",
+          )
+          a.trocar("'Aparelho atualizado com sucesso.'", "'Aparelho liberado.'", marca="'Aparelho liberado.'")
+
+          a.regex(
+              r"Nenhum outro operador conectado agora\.\s*Conecte seu 2º aparelho usando a\s*mesma conta!",
+              'Ninguém mais conectado agora. Toque em "Adicionar pessoa" para convidar.',
+              marca="Toque em \"Adicionar pessoa\"",
+          )
+
+          a.trocar(
+              '<Users className="h-3.5 w-3.5 text-slate-500" />',
+              '<button\n'
+              '                          type="button"\n'
+              '                          onClick={() => setAccountModalOpen(true)}\n'
+              '                          className="inline-flex min-h-[28px] items-center gap-1 rounded-lg bg-orange-500/12 px-2 text-[11px] font-semibold text-orange-400 cursor-pointer"\n'
+              '                        >\n'
+              '                          <Plus className="h-3 w-3" />\n'
+              '                          <span>Adicionar pessoa</span>\n'
+              '                        </button>',
+              marca="<span>Adicionar pessoa</span>",
+          )
+
+          # ---------------------------------------------------------------------------
+          # src/audio/BackgroundRadioEngine.ts
+          # ---------------------------------------------------------------------------
+          print('> src/audio/BackgroundRadioEngine.ts')
+          e = Arq('src/audio/BackgroundRadioEngine.ts')
+
+          e.trocar(
+              "export interface EngineCallbacks {",
+              r'''type LocalNotificationsPlugin = {
+            checkPermissions(): Promise<{display: string}>;
+            requestPermissions(): Promise<{display: string}>;
+            schedule(options: {notifications: Array<Record<string, unknown>>}): Promise<unknown>;
+            createChannel?(channel: Record<string, unknown>): Promise<void>;
+          };
+
+          function getNativeNotifications(): LocalNotificationsPlugin | null {
+            if (typeof window === 'undefined') return null;
+            const cap = (
+              window as unknown as {
+                Capacitor?: {isNativePlatform?: () => boolean; Plugins?: Record<string, unknown>};
+              }
+            ).Capacitor;
+            if (!cap?.isNativePlatform?.()) return null;
+            return (cap.Plugins?.LocalNotifications as LocalNotificationsPlugin | undefined) || null;
+          }
+
+          function mapNativePermission(value: string): NotificationPermission {
+            if (value === 'granted') return 'granted';
+            if (value === 'denied') return 'denied';
+            return 'default';
+          }
+
+          export interface EngineCallbacks {''',
+              marca="function getNativeNotifications",
+          )
+
+          e.trocar(
+              "public micPermission: 'granted' | 'denied' | 'prompt' | 'unknown' = 'unknown';",
+              "public micPermission: 'granted' | 'denied' | 'prompt' | 'unknown' = 'unknown';\n"
+              "  public notificationPermission: NotificationPermission | 'unsupported' =\n"
+              "    typeof window !== 'undefined' && 'Notification' in window\n"
+              "      ? Notification.permission\n"
+              "      : 'unsupported';\n"
+              "  private nativeChannelsReady = false;",
+              marca="private nativeChannelsReady",
+          )
+
+          e.regex(
+              r"this\.probePermissions\(\);\s*this\.setupVisibilityListener\(\);",
+              "this.probePermissions();\n    void this.probeNativeNotifications();\n    this.setupVisibilityListener();",
+              marca="void this.probeNativeNotifications();",
+          )
+
+          e.trocar(
+              "  public async requestNotifications(): Promise<NotificationPermission | 'unsupported'> {",
+              r'''  private async probeNativeNotifications() {
+              const ln = getNativeNotifications();
+              if (!ln) return;
+              try {
+                const res = await ln.checkPermissions();
+                this.notificationPermission = mapNativePermission(res.display);
+                this.callbacks.onStateChange?.();
+              } catch {
+                // ignore
+              }
+            }
+
+            private async ensureNativeChannels(ln: LocalNotificationsPlugin) {
+              if (this.nativeChannelsReady || !ln.createChannel) return;
+              try {
+                await ln.createChannel({
+                  id: 'radio-voz',
+                  name: 'Chamadas de voz',
+                  description: 'Aviso quando alguém fala no canal',
+                  importance: 4,
+                  visibility: 1,
+                  vibration: true,
+                });
+                await ln.createChannel({
+                  id: 'radio-urgente',
+                  name: 'Alertas urgentes',
+                  description: 'Prioridade, alerta e chamada direta',
+                  importance: 5,
+                  visibility: 1,
+                  vibration: true,
+                });
+                this.nativeChannelsReady = true;
+              } catch {
+                // ignore
+              }
+            }
+
+            public async requestNotifications(): Promise<NotificationPermission | 'unsupported'> {
+              const ln = getNativeNotifications();
+              if (ln) {
+                try {
+                  const res = await ln.requestPermissions();
+                  this.notificationPermission = mapNativePermission(res.display);
+                  if (this.notificationPermission === 'granted') await this.ensureNativeChannels(ln);
+                } catch {
+                  this.notificationPermission = 'denied';
+                }
+                this.callbacks.onStateChange?.();
+                return this.notificationPermission;
+              }''',
+              marca="private async probeNativeNotifications",
+          )
+
+          e.trocar(
+              "  public notifyBackgroundEvent(title: string, body: string, urgent = false) {",
+              r'''  public notifyBackgroundEvent(title: string, body: string, urgent = false) {
+              const ln = getNativeNotifications();
+              if (ln) {
+                if (this.notificationPermission !== 'granted') return;
+                if (document.visibilityState === 'visible' && !urgent) return;
+                void this.ensureNativeChannels(ln)
+                  .then(() =>
+                    ln.schedule({
+                      notifications: [
+                        {
+                          id: Date.now() % 2147483000,
+                          title,
+                          body,
+                          channelId: urgent ? 'radio-urgente' : 'radio-voz',
+                        },
+                      ],
+                    })
+                  )
+                  .catch(() => {});
+                return;
+              }''',
+              marca="channelId: urgent ? 'radio-urgente'",
+          )
+
+          # ---------------------------------------------------------------------------
+          # src/components/AccountModal.tsx
+          # ---------------------------------------------------------------------------
+          print('> src/components/AccountModal.tsx')
+          m = Arq('src/components/AccountModal.tsx')
+
+          m.trocar("Minha Conta e Aparelhos", "Minha Conta e Pessoas", marca="Minha Conta e Pessoas")
+          m.trocar("? 'enterprise' : nextTier;", "? 'enterprise' : 'family';", marca="? 'enterprise' : 'family';")
+          if 'grid grid-cols-2 gap-1.5' in m.texto:
+              m.regex(r'<div className="grid grid-cols-2 gap-1\.5">.*?</button>\s*</div>', "")
+          else:
+              print('  ja aplicado em src/components/AccountModal.tsx: botoes de plano removidos')
+
+          m.regex(
+              r'\n\s*<div className="mt-5">\s*<div className="flex items-center justify-between">\s*<h4',
+              lambda mt: r'''
+                  <div className="mt-5 space-y-2.5 rounded-xl border border-white/10 bg-[#0B0F14] p-4">
+                    <p className="text-xs font-semibold text-white">Como adicionar uma pessoa</p>
+                    <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-slate-400">
+                      <li>A pessoa instala o app no celular dela.</li>
+                      <li>
+                        Entra com o e-mail{' '}
+                        <span className="font-mono text-slate-200">{account.email}</span> e a senha da conta.
+                      </li>
+                      <li>O aparelho entra sozinho enquanto houver vaga.</li>
+                    </ol>
+                    <div className="flex gap-2">
+                      <a
+                        href={`https://wa.me/?text=${encodeURIComponent(
+                          `Instale o Everton Radio em ${window.location.origin} e entre com o e-mail ${account.email} e a senha que combinamos.`
+                        )}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex flex-1 min-h-[38px] items-center justify-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5 shrink-0" />
+                        <span>Convidar pelo WhatsApp</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => void navigator.clipboard?.writeText(account.email)}
+                        className="min-h-[38px] rounded-lg border border-white/10 bg-[#121821] px-3 text-xs font-semibold text-slate-200 cursor-pointer"
+                      >
+                        Copiar e-mail
+                      </button>
+                    </div>
+                  </div>
+          '''
+              + mt.group(0),
+              marca="Como adicionar uma pessoa",
+          )
+
+          m.trocar("Aparelhos Vinculados (", "Pessoas e aparelhos (", marca="Pessoas e aparelhos (")
+          m.trocar(
+              '<span className="text-[11px] text-slate-500">Novos familiares requerem aprovação</span>',
+              '<span className="text-[11px] text-slate-500">\n'
+              '              {Math.max(0, account.maxDevices - account.devices.length)} vaga(s) livre(s)\n'
+              '            </span>',
+              marca="vaga(s) livre(s)",
+          )
+          m.trocar(
+              "const isCurrent = dev.deviceId === currentDeviceId;",
+              "const isCurrent = dev.deviceId === currentDeviceId;\n"
+              "              const dx = dev as typeof dev & {person?: string; online?: boolean};",
+              marca="const dx = dev as typeof dev",
+          )
+          m.trocar(
+              "{dev.label} {isCurrent ? '(Este aparelho)' : ''}",
+              "{dx.person || dev.label} {isCurrent ? '(Você)' : ''}",
+              marca="{dx.person || dev.label}",
+          )
+          m.trocar(
+              "· {dev.approved ? 'Aprovado' : 'Aguardando aprovação'}",
+              "· {!dev.approved ? 'Pausado pelo administrador' : dx.online ? 'Online' : 'Liberado'}",
+              marca="Pausado pelo administrador' : dx.online",
+          )
+          m.trocar(
+              "{new Date(dev.lastSeenAt).toLocaleString('pt-BR')}",
+              "{dev.label} · {new Date(dev.lastSeenAt).toLocaleString('pt-BR')}",
+              marca="{dev.label} · {new Date(dev.lastSeenAt)",
+          )
+          m.trocar('title="Desconectar este aparelho"', 'title="Remover esta pessoa"', marca='title="Remover esta pessoa"')
+
+          # ---------------------------------------------------------------------------
+          # src/components/SubscriptionGate.tsx
+          # ---------------------------------------------------------------------------
+          print('> src/components/SubscriptionGate.tsx')
+          g = Arq('src/components/SubscriptionGate.tsx')
+
+          g.trocar("Familiar / Aparelho Aguardando Aprovação", "Aparelho pausado", marca="'Aparelho pausado'")
+          g.trocar("? 'enterprise' : nextTier;", "? 'enterprise' : 'family';", marca="? 'enterprise' : 'family';")
+          g.regex(
+              r"Por segurança contra uso acima do contratado.*?em segundos\.",
+              "Este aparelho foi pausado pelo administrador. Fale com o suporte pelo WhatsApp para liberar.",
+              marca="Este aparelho foi pausado pelo administrador. Fale",
+          )
+          g.regex(
+              r"Seu plano atual permite até \{account\.maxDevices\} aparelho\(s\)\..*?passará por aprovação\):",
+              "Todas as {account.maxDevices} vagas da conta estão em uso. Remova um aparelho que não usa mais para liberar este. Se precisa de mais vagas, aumente o limite do plano.",
+              marca="vagas da conta estão em uso. Remova",
+          )
+          g.trocar("<span>Substituir</span>", "<span>Remover e usar este</span>", marca="Remover e usar este")
+          if 'grid grid-cols-2 gap-2' in g.texto:
+              g.regex(r'<div className="grid grid-cols-2 gap-2">.*?</button>\s*</div>', "")
+          else:
+              print('  ja aplicado em src/components/SubscriptionGate.tsx: botoes de plano removidos')
+          g.trocar(
+              "{preset} ap. {preset <= 5 ? '(Fam)' : '(Emp)'}",
+              "{preset} aparelhos",
+              marca="{preset} aparelhos",
+          )
+
+          # ---------------------------------------------------------------------------
+          # Resultado
+          # ---------------------------------------------------------------------------
+          if erros:
+              print('\nNAO FOI ALTERADO NADA. Problemas encontrados:')
+              for linha in erros:
+                  print(' -', linha)
+              sys.exit(1)
+
+          for arq in arquivos:
+              (RAIZ / arq.caminho).write_text(arq.texto, encoding='utf-8')
+          (RAIZ / 'package.json').write_text(PACKAGE_NOVO, encoding='utf-8')
+          for nome, conteudo in NOVOS.items():
+              (RAIZ / nome).write_text(conteudo, encoding='utf-8')
+
+          gi = RAIZ / '.gitignore'
+          conteudo_gi = gi.read_text(encoding='utf-8') if gi.exists() else ''
+          for linha_gi in ['data/', 'dev-dist/']:
+              if linha_gi not in conteudo_gi.splitlines():
+                  if conteudo_gi and not conteudo_gi.endswith('\n'):
+                      conteudo_gi += '\n'
+                  conteudo_gi += linha_gi + '\n'
+          gi.write_text(conteudo_gi, encoding='utf-8')
+
+          print('\nTudo aplicado com sucesso.')
+          PYEOF
+          python3 /tmp/aplicar.py
+
+      - name: Parar de versionar dados locais
+        run: |
+          git rm -r --cached data 2>/dev/null || true
+          git rm -r --cached dev-dist 2>/dev/null || true
+
+      - name: Salvar no repositório
+        run: |
+          git config user.name "Claude (automático)"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nada para salvar."
+            exit 0
+          fi
+          git commit -m "Correções: login, pessoas sem aprovação, notificações e dados no Firestore"
+          git push
