@@ -7,6 +7,8 @@ import {fileURLToPath} from 'url';
 import {WebSocketServer, WebSocket} from 'ws';
 import {createServer as createViteServer} from 'vite';
 import {calculatePlanQuote, formatBRL, type PlanTier} from './src/utils/pricing.ts';
+import {initStorage, persist} from './storage.ts';
+import {notifyAdmin} from './notify.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,13 +19,15 @@ const STORE_FILE = path.join(DATA_DIR, 'store.json');
 
 const FOUR_DAYS_MS = 4 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+let SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';
 
 export interface AccountDevice {
   deviceId: string;
   label: string;
   approved: boolean;
   isPrimary?: boolean;
+  person?: string;
+  revoked?: boolean;
   lastSeenAt: number;
 }
 
@@ -312,13 +316,12 @@ function verifySameOriginOnCookieMutation(req: Request, res: Response, next: Nex
   next();
 }
 
-function loadStore() {
+function loadStore(raw: string | null) {
   try {
-    if (!fs.existsSync(STORE_FILE)) {
+    if (!raw) {
       saveStore();
       return;
     }
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoreData>;
     const mergedCommercial: CommercialConfig = {
       ...DEFAULT_COMMERCIAL,
@@ -370,7 +373,7 @@ function saveStore() {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, {recursive: true});
     }
-    fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), 'utf8');
+    persist('store', JSON.stringify(store, null, 2));
   } catch {
     // ignore
   }
@@ -457,7 +460,12 @@ function serializeAccount(account: StoredAccount) {
         : fallbackQuote.monthlyPrice,
     manuallyBlocked: account.manuallyBlocked,
     blockedReason: account.blockedReason,
-    devices: account.devices,
+    devices: account.devices.map((d) => ({
+      ...d,
+      online: Array.from(clients.values()).some(
+        (c) => c.authenticated && c.accountId === account.id && c.deviceId === d.deviceId
+      ),
+    })),
     access: evaluateAccountAccess(account),
     onlineCount,
     latestPayment,
@@ -474,51 +482,58 @@ function registerAccountDevice(
   const cleanId = deviceId.trim().slice(0, 64);
   const cleanLabel = (deviceLabel || 'Aparelho').trim().slice(0, 48);
   if (!cleanId) {
-    return {
-      ok: false,
-      code: 'INVALID_DEVICE',
-      reason: 'Identificador de aparelho inválido.',
-    };
+    return {ok: false, code: 'INVALID_DEVICE', reason: 'Identificador de aparelho inválido.'};
   }
+  const agora = Date.now();
   const existing = account.devices.find((d) => d.deviceId === cleanId);
   if (existing) {
-    existing.lastSeenAt = Date.now();
+    const visto = existing.lastSeenAt;
+    const rotuloAntes = existing.label;
+    const aprovadoAntes = existing.approved;
+    existing.lastSeenAt = agora;
     existing.label = cleanLabel;
-    saveStore();
+    if (!existing.approved && !existing.revoked) {
+      const approvedCount = account.devices.filter((d) => d.approved).length;
+      if (approvedCount < account.maxDevices) existing.approved = true;
+    }
+    if (
+      rotuloAntes !== cleanLabel ||
+      aprovadoAntes !== existing.approved ||
+      agora - visto > 60000
+    ) {
+      saveStore();
+    }
     if (!existing.approved) {
       return {
         ok: false,
         code: 'DEVICE_PENDING',
-        reason:
-          'Este aparelho/familiar foi registrado na conta e aguarda a aprovação do administrador para entrar no ar.',
+        reason: existing.revoked
+          ? 'O acesso deste aparelho foi pausado pelo administrador. Fale com o suporte para liberar.'
+          : 'Este aparelho ainda não foi liberado. Fale com o suporte para liberar.',
       };
     }
     return {ok: true};
   }
   if (account.devices.length >= account.maxDevices) {
+    notifyAdmin(
+      `📱 Aparelho acima do limite no Everton Radio\n${account.name} (${account.email})\nLimite: ${account.maxDevices} aparelhos`,
+      `limite_${account.id}`
+    );
     return {
       ok: false,
       code: 'DEVICE_LIMIT',
-      reason: `Limite de ${account.maxDevices} aparelhos atingido neste plano. Remova um aparelho antigo ou solicite aumento de aparelhos via PIX.`,
+      reason: `Todas as ${account.maxDevices} vagas da conta estão em uso. Remova um aparelho que não usa mais para liberar este, ou aumente o limite do plano.`,
     };
   }
   const isFirst = account.devices.length === 0;
   account.devices.push({
     deviceId: cleanId,
     label: cleanLabel,
-    approved: isFirst,
+    approved: true,
     isPrimary: isFirst,
-    lastSeenAt: Date.now(),
+    lastSeenAt: agora,
   });
   saveStore();
-  if (!isFirst) {
-    return {
-      ok: false,
-      code: 'DEVICE_PENDING',
-      reason:
-        'Novo familiar/aparelho adicionado à conta! Aguarde a aprovação do administrador no painel para liberar o rádio neste aparelho.',
-    };
-  }
   return {ok: true};
 }
 
@@ -568,14 +583,13 @@ function seedDefaultChannels() {
   }
 }
 
-function loadPersistedChannels() {
+function loadPersistedChannels(raw: string | null) {
   try {
-    if (!fs.existsSync(CHANNELS_FILE)) {
+    if (!raw) {
       seedDefaultChannels();
       savePersistedChannels();
       return;
     }
-    const raw = fs.readFileSync(CHANNELS_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Array<Omit<ChannelState, 'activeSpeaker'>>;
     if (!Array.isArray(parsed) || parsed.length === 0) {
       seedDefaultChannels();
@@ -610,14 +624,22 @@ function savePersistedChannels() {
     const persistable = Array.from(channels.values())
       .filter((ch) => !ch.isDirect)
       .map(({activeSpeaker: _unused, ...rest}) => rest);
-    fs.writeFileSync(CHANNELS_FILE, JSON.stringify(persistable, null, 2), 'utf8');
+    persist('channels', JSON.stringify(persistable, null, 2));
   } catch {
     // ignore
   }
 }
 
-loadStore();
-loadPersistedChannels();
+const initialData = await initStorage();
+loadStore(initialData.store);
+loadPersistedChannels(initialData.channels);
+if (!SESSION_SECRET) {
+  SESSION_SECRET = initialData.secret?.trim() || '';
+  if (!SESSION_SECRET) {
+    SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+    persist('secret', SESSION_SECRET);
+  }
+}
 
 function serializeChannel(ch: ChannelState) {
   let memberCount = 0;
@@ -921,6 +943,9 @@ async function startServer() {
 
     store.accounts.push(newAccount);
     saveStore();
+    notifyAdmin(
+      `🆕 Novo cadastro no Everton Radio\n${name}\n${email}${phone ? '\n' + phone : ''}`
+    );
 
     const token = signToken({
       kind: 'user',
@@ -1115,6 +1140,9 @@ async function startServer() {
     };
 
     store.payments.unshift(payment);
+    notifyAdmin(
+      `💰 PIX informado no Everton Radio\n${account.name} (${account.email})\n${quote.planName} · ${formatBRL(quote.monthlyPrice)}`
+    );
     if (store.payments.length > 200) {
       store.payments.length = 200;
     }
@@ -1389,6 +1417,7 @@ async function startServer() {
       return;
     }
     dev.approved = true;
+    dev.revoked = false;
     saveStore();
     res.json({account: serializeAccount(account)});
   });
@@ -1405,6 +1434,7 @@ async function startServer() {
       return;
     }
     dev.approved = false;
+    dev.revoked = true;
     saveStore();
     for (const c of clients.values()) {
       if (c.accountId === account.id && c.deviceId === dev.deviceId) {
@@ -1852,6 +1882,14 @@ async function startServer() {
           if (callsign) {
             peer.callsign = callsign;
           }
+          if (callsign && peer.accountId && peer.deviceId) {
+            const contaPessoa = store.accounts.find((a) => a.id === peer.accountId);
+            const aparelhoPessoa = contaPessoa?.devices.find((d) => d.deviceId === peer.deviceId);
+            if (aparelhoPessoa && aparelhoPessoa.person !== callsign) {
+              aparelhoPessoa.person = callsign;
+              saveStore();
+            }
+          }
           const status = msg.status;
           if (status === 'available' || status === 'busy' || status === 'dnd') {
             peer.status = status;
@@ -2251,7 +2289,7 @@ async function startServer() {
     });
   }
 
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Everton Radio Server listening on http://0.0.0.0:${PORT}`);
   });

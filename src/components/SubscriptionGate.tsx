@@ -69,7 +69,7 @@ export const SubscriptionGate: React.FC<SubscriptionGateProps> = ({
   const syncQuote = (nextDevices: number, nextTier: PlanTier) => {
     const clamped = Math.max(2, Math.min(100, Math.round(nextDevices) || 2));
     const enforcedTier: PlanTier =
-      clamped > (commercial.familyMaxDevices || 5) ? 'enterprise' : nextTier;
+      clamped > (commercial.familyMaxDevices || 5) ? 'enterprise' : 'family';
     setSelectedDevices(clamped);
     setSelectedTier(enforcedTier);
     void onUpdatePlanQuote(clamped, enforcedTier);
@@ -83,7 +83,7 @@ export const SubscriptionGate: React.FC<SubscriptionGateProps> = ({
   };
 
   const statusHeadline = isDevicePending
-    ? 'Familiar / Aparelho Aguardando Aprovação'
+    ? 'Aparelho pausado'
     : isDeviceLimitOnly
     ? `Limite de ${account.maxDevices} aparelhos atingido`
     : account.access.status === 'blocked_admin'
@@ -176,9 +176,7 @@ export const SubscriptionGate: React.FC<SubscriptionGateProps> = ({
                   Aparelho identificado: {deviceLabel}
                 </p>
                 <p className="mt-1 text-xs text-amber-200/80">
-                  Por segurança contra uso acima do contratado, cada familiar ou aparelho extra
-                  precisa ser aprovado pelo administrador no painel. Assim que ele clicar em
-                  Aprovar, esta tela libera o rádio automaticamente em segundos.
+                  Este aparelho foi pausado pelo administrador. Fale com o suporte pelo WhatsApp para liberar.
                 </p>
               </div>
             </div>
@@ -217,9 +215,7 @@ export const SubscriptionGate: React.FC<SubscriptionGateProps> = ({
         ) : isDeviceLimitOnly ? (
           <div className="mt-6 space-y-3">
             <p className="text-xs font-medium text-slate-300">
-              Seu plano atual permite até {account.maxDevices} aparelho(s). Para liberar mais
-              familiares/aparelhos, solicite aumento de plano via PIX ao administrador ou substitua
-              um aparelho antigo abaixo (o novo aparelho também passará por aprovação):
+              Todas as {account.maxDevices} vagas da conta estão em uso. Remova um aparelho que não usa mais para liberar este. Se precisa de mais vagas, aumente o limite do plano.
             </p>
             <div className="divide-y divide-white/8 rounded-xl border border-white/10 bg-[#0B0F14]">
               {account.devices.map((dev) => (
@@ -240,7 +236,7 @@ export const SubscriptionGate: React.FC<SubscriptionGateProps> = ({
                     className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-orange-500 px-3 text-xs font-semibold text-slate-950 hover:bg-orange-400 cursor-pointer shrink-0"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    <span>Substituir</span>
+                    <span>Remover e usar este</span>
                   </button>
                 </div>
               ))}
@@ -282,39 +278,7 @@ export const SubscriptionGate: React.FC<SubscriptionGateProps> = ({
 
             {/* Dynamic Plan & Device Calculator */}
             <div className="rounded-xl border border-white/10 bg-[#0B0F14] p-4 sm:p-5 space-y-4">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={quote.forcedEnterprise}
-                  onClick={() => {
-                    const nextDev = Math.min(selectedDevices, commercial.familyMaxDevices || 5);
-                    syncQuote(nextDev, 'family');
-                  }}
-                  className={`flex min-h-[42px] items-center justify-center gap-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                    quote.tier === 'family'
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'border border-white/10 bg-[#121821] text-slate-300'
-                  }`}
-                >
-                  <Home className="h-4 w-4" />
-                  <span>Plano Familiar (até 5)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextDev = Math.max(selectedDevices, 6);
-                    syncQuote(nextDev, 'enterprise');
-                  }}
-                  className={`flex min-h-[42px] items-center justify-center gap-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
-                    quote.tier === 'enterprise'
-                      ? 'bg-orange-500 text-slate-950'
-                      : 'border border-white/10 bg-[#121821] text-slate-300'
-                  }`}
-                >
-                  <Building2 className="h-4 w-4" />
-                  <span>Plano Empresa (6+)</span>
-                </button>
-              </div>
+              
 
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
@@ -375,7 +339,7 @@ export const SubscriptionGate: React.FC<SubscriptionGateProps> = ({
                         : 'border border-white/10 bg-[#121821] text-slate-300 hover:text-white'
                     }`}
                   >
-                    {preset} ap. {preset <= 5 ? '(Fam)' : '(Emp)'}
+                    {preset} aparelhos
                   </button>
                 ))}
               </div>

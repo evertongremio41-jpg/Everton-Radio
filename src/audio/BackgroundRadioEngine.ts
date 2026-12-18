@@ -88,6 +88,30 @@ export function encodeWavBlob(pcmBase64: string, sampleRate: number): Blob {
   return new Blob([buffer], {type: 'audio/wav'});
 }
 
+type LocalNotificationsPlugin = {
+  checkPermissions(): Promise<{display: string}>;
+  requestPermissions(): Promise<{display: string}>;
+  schedule(options: {notifications: Array<Record<string, unknown>>}): Promise<unknown>;
+  createChannel?(channel: Record<string, unknown>): Promise<void>;
+};
+
+function getNativeNotifications(): LocalNotificationsPlugin | null {
+  if (typeof window === 'undefined') return null;
+  const cap = (
+    window as unknown as {
+      Capacitor?: {isNativePlatform?: () => boolean; Plugins?: Record<string, unknown>};
+    }
+  ).Capacitor;
+  if (!cap?.isNativePlatform?.()) return null;
+  return (cap.Plugins?.LocalNotifications as LocalNotificationsPlugin | undefined) || null;
+}
+
+function mapNativePermission(value: string): NotificationPermission {
+  if (value === 'granted') return 'granted';
+  if (value === 'denied') return 'denied';
+  return 'default';
+}
+
 export interface EngineCallbacks {
   onChunk: (pcmBase64: string, level: number, seq: number) => void;
   onSpectrum: (bars: number[]) => void;
@@ -134,10 +158,16 @@ export class BackgroundRadioEngine {
   public mediaSessionActive = false;
   public wakeLockActive = false;
   public micPermission: 'granted' | 'denied' | 'prompt' | 'unknown' = 'unknown';
+  public notificationPermission: NotificationPermission | 'unsupported' =
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported';
+  private nativeChannelsReady = false;
 
   constructor(callbacks: EngineCallbacks) {
     this.callbacks = callbacks;
     this.probePermissions();
+    void this.probeNativeNotifications();
     this.setupVisibilityListener();
   }
 
@@ -340,7 +370,56 @@ export class BackgroundRadioEngine {
     }
   }
 
+  private async probeNativeNotifications() {
+    const ln = getNativeNotifications();
+    if (!ln) return;
+    try {
+      const res = await ln.checkPermissions();
+      this.notificationPermission = mapNativePermission(res.display);
+      this.callbacks.onStateChange?.();
+    } catch {
+      // ignore
+    }
+  }
+
+  private async ensureNativeChannels(ln: LocalNotificationsPlugin) {
+    if (this.nativeChannelsReady || !ln.createChannel) return;
+    try {
+      await ln.createChannel({
+        id: 'radio-voz',
+        name: 'Chamadas de voz',
+        description: 'Aviso quando alguém fala no canal',
+        importance: 4,
+        visibility: 1,
+        vibration: true,
+      });
+      await ln.createChannel({
+        id: 'radio-urgente',
+        name: 'Alertas urgentes',
+        description: 'Prioridade, alerta e chamada direta',
+        importance: 5,
+        visibility: 1,
+        vibration: true,
+      });
+      this.nativeChannelsReady = true;
+    } catch {
+      // ignore
+    }
+  }
+
   public async requestNotifications(): Promise<NotificationPermission | 'unsupported'> {
+    const ln = getNativeNotifications();
+    if (ln) {
+      try {
+        const res = await ln.requestPermissions();
+        this.notificationPermission = mapNativePermission(res.display);
+        if (this.notificationPermission === 'granted') await this.ensureNativeChannels(ln);
+      } catch {
+        this.notificationPermission = 'denied';
+      }
+      this.callbacks.onStateChange?.();
+      return this.notificationPermission;
+    }
     if (typeof window === 'undefined' || !('Notification' in window)) {
       return 'unsupported';
     }
@@ -353,6 +432,26 @@ export class BackgroundRadioEngine {
   }
 
   public notifyBackgroundEvent(title: string, body: string, urgent = false) {
+    const ln = getNativeNotifications();
+    if (ln) {
+      if (this.notificationPermission !== 'granted') return;
+      if (document.visibilityState === 'visible' && !urgent) return;
+      void this.ensureNativeChannels(ln)
+        .then(() =>
+          ln.schedule({
+            notifications: [
+              {
+                id: Date.now() % 2147483000,
+                title,
+                body,
+                channelId: urgent ? 'radio-urgente' : 'radio-voz',
+              },
+            ],
+          })
+        )
+        .catch(() => {});
+      return;
+    }
     if (typeof window === 'undefined' || !('Notification' in window)) return;
     if (Notification.permission !== 'granted') return;
     if (document.visibilityState === 'visible' && !urgent) return;

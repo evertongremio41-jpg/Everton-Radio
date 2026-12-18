@@ -53,6 +53,24 @@ const STORAGE_CALLSIGN_KEY = 'everton_radio_callsign';
 const STORAGE_CHANNEL_KEY = 'everton_radio_active_channel';
 const STORAGE_PINS_KEY = 'everton_radio_admin_pins';
 const STORAGE_DEVICE_ID_KEY = 'everton_radio_device_id';
+const STORAGE_TOKEN_KEY = 'everton_radio_token';
+
+function readSavedToken(): string {
+  try {
+    return localStorage.getItem(STORAGE_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function saveToken(token: string) {
+  try {
+    if (token) localStorage.setItem(STORAGE_TOKEN_KEY, token);
+    else localStorage.removeItem(STORAGE_TOKEN_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 function getOrCreateDeviceId(): string {
   try {
@@ -112,7 +130,7 @@ export default function App() {
 
   // Auth & Subscription State (Bearer token held strictly in React state)
   const [authLoading, setAuthLoading] = useState(true);
-  const [userToken, setUserToken] = useState<string>('');
+  const [userToken, setUserToken] = useState<string>(readSavedToken);
   const [account, setAccount] = useState<PublicAccount | null>(null);
   const [deviceLimitError, setDeviceLimitError] = useState<string | null>(null);
   const [deviceErrorCode, setDeviceErrorCode] = useState<string | null>(null);
@@ -139,6 +157,7 @@ export default function App() {
   const [mobileChannelSubtab, setMobileChannelSubtab] = useState<'list' | 'manage'>('list');
 
   const [wsConnected, setWsConnected] = useState(false);
+  const [wsEpoch, setWsEpoch] = useState(0);
   const [myClientId, setMyClientId] = useState<string | null>(null);
   const [callsign, setCallsign] = useState<string>(() => {
     try {
@@ -202,6 +221,7 @@ export default function App() {
   const [swActive, setSwActive] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const lastAuthRequiredRef = useRef(0);
   const engineRef = useRef<BackgroundRadioEngine | null>(null);
   const activeChannelIdRef = useRef(activeChannelId);
   const channelsRef = useRef(channels);
@@ -279,6 +299,7 @@ export default function App() {
         );
 
         if (!res.ok) {
+          if (res.status !== 401) return; // erro temporário do servidor: mantém o login
           const commRes = await fetch('/api/commercial').catch(() => null);
           if (commRes && commRes.ok) {
             const cData = (await commRes.json()) as {commercial?: CommercialConfig};
@@ -286,6 +307,7 @@ export default function App() {
           }
           setAccount(null);
           setUserToken('');
+          saveToken('');
           return;
         }
 
@@ -297,6 +319,7 @@ export default function App() {
           deviceErrorCode?: string | null;
         };
 
+        saveToken(data.token);
         setUserToken(data.token);
         setAccount(data.account);
         setCommercial(data.commercial);
@@ -316,6 +339,29 @@ export default function App() {
 
   useEffect(() => {
     void refreshSession();
+  }, [refreshSession]);
+
+  // Há token salvo mas o servidor ainda não respondeu (reiniciando/acordando): tenta de novo sozinho
+  useEffect(() => {
+    if (account || !userToken || authLoading) return;
+    const t = window.setInterval(() => {
+      void refreshSession();
+    }, 3000);
+    return () => window.clearInterval(t);
+  }, [account, userToken, authLoading, refreshSession]);
+
+  // Ao voltar do segundo plano: confere a sessão e reconecta o rádio na hora
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      void refreshSession();
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        setWsEpoch((e) => e + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
   }, [refreshSession]);
 
   // Auto-poll every 5s when account is blocked/expired, has pending PIX, or device is awaiting admin approval
@@ -350,6 +396,7 @@ export default function App() {
     setIsTransmitting(false);
     setAccount(null);
     setUserToken('');
+    saveToken('');
     setDeviceLimitError(null);
     setDeviceErrorCode(null);
     setAccountModalOpen(false);
@@ -380,8 +427,8 @@ export default function App() {
         setDeviceErrorCode(data.deviceErrorCode || null);
         showToast(
           data.deviceLimitError
-            ? 'Aparelho substituído — aguardando aprovação do administrador.'
-            : 'Aparelho atualizado com sucesso.'
+            ? 'Não foi possível liberar este aparelho. Confira o limite.'
+            : 'Aparelho liberado.'
         );
       }
     },
@@ -661,8 +708,12 @@ export default function App() {
           }
 
           case 'auth:required': {
-            setAccount(null);
-            setUserToken('');
+            const agoraAuth = Date.now();
+            if (agoraAuth - lastAuthRequiredRef.current > 4000) {
+              lastAuthRequiredRef.current = agoraAuth;
+              void refreshSession();
+              setWsEpoch((e) => e + 1);
+            }
             break;
           }
 
@@ -908,7 +959,7 @@ export default function App() {
       if (pingTimer) window.clearInterval(pingTimer);
       wsRef.current?.close();
     };
-  }, [isAccountActive, userToken, deviceId, deviceLabel, persistPinLocally, refreshSession, showToast]);
+  }, [isAccountActive, userToken, wsEpoch, deviceId, deviceLabel, persistPinLocally, refreshSession, showToast]);
 
   // Desktop Spacebar Push-to-Talk hotkey
   useEffect(() => {
@@ -974,10 +1025,7 @@ export default function App() {
       mediaSessionActive: Boolean(engine?.mediaSessionActive),
       wakeLockSupported: typeof navigator !== 'undefined' && 'wakeLock' in navigator,
       wakeLockActive: Boolean(engine?.wakeLockActive),
-      notificationPermission:
-        typeof window !== 'undefined' && 'Notification' in window
-          ? Notification.permission
-          : 'unsupported',
+      notificationPermission: engine?.notificationPermission ?? 'unsupported',
       micPermission: engine?.micPermission || 'unknown',
       serviceWorkerActive: swActive,
     };
@@ -1142,6 +1190,28 @@ export default function App() {
     );
   }
 
+  // Há login salvo, mas o servidor ainda não respondeu: não manda para a tela de login
+  if (!account && userToken) {
+    return (
+      <div className="flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-[#0B0F14] px-6 text-center text-sm text-slate-300">
+        <p>Reconectando ao Everton Radio...</p>
+        <p className="text-xs text-slate-500">
+          O servidor pode levar alguns segundos para acordar.
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            saveToken('');
+            setUserToken('');
+          }}
+          className="rounded-lg border border-white/10 bg-[#121821] px-4 py-2 text-xs font-medium text-slate-200 cursor-pointer"
+        >
+          Entrar com outra conta
+        </button>
+      </div>
+    );
+  }
+
   // Route 2: Account Required Gate (Create Account 4-Day Free Trial / Login)
   if (!account) {
     return (
@@ -1150,6 +1220,7 @@ export default function App() {
         deviceId={deviceId}
         deviceLabel={deviceLabel}
         onAuthenticated={(token, acc, comm, devErr, devCode) => {
+          saveToken(token);
           setUserToken(token);
           setAccount(acc);
           setCommercial(comm);
@@ -1549,14 +1620,20 @@ export default function App() {
                         <h2 className="font-display text-xs font-semibold tracking-wide text-slate-400">
                           Operadores Online
                         </h2>
-                        <Users className="h-3.5 w-3.5 text-slate-500" />
+                        <button
+                          type="button"
+                          onClick={() => setAccountModalOpen(true)}
+                          className="inline-flex min-h-[28px] items-center gap-1 rounded-lg bg-orange-500/12 px-2 text-[11px] font-semibold text-orange-400 cursor-pointer"
+                        >
+                          <Plus className="h-3 w-3" />
+                          <span>Adicionar pessoa</span>
+                        </button>
                       </div>
                     </div>
 
                     {otherPeers.length === 0 ? (
                       <p className="px-4 py-3 text-xs leading-relaxed text-slate-500">
-                        Nenhum outro operador conectado agora. Conecte seu 2º aparelho usando a
-                        mesma conta!
+                        Ninguém mais conectado agora. Toque em "Adicionar pessoa" para convidar.
                       </p>
                     ) : (
                       <div className="divide-y divide-white/6">

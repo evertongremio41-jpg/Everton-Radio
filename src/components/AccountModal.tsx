@@ -84,7 +84,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const updateQuote = (nextDevices: number, nextTier: PlanTier) => {
     const clamped = Math.max(2, Math.min(100, Math.round(nextDevices) || 2));
     const enforcedTier: PlanTier =
-      clamped > (commercial.familyMaxDevices || 5) ? 'enterprise' : nextTier;
+      clamped > (commercial.familyMaxDevices || 5) ? 'enterprise' : 'family';
     setDevicesInput(clamped);
     setTierInput(enforcedTier);
     void onUpdatePlanQuote(clamped, enforcedTier);
@@ -103,7 +103,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
         <div className="flex items-start justify-between gap-4">
           <div>
             <h3 className="font-display text-lg font-semibold text-white">
-              Minha Conta e Aparelhos
+              Minha Conta e Pessoas
             </h3>
             <p className="mt-0.5 text-xs text-slate-400">
               {account.name} · {account.email}
@@ -172,35 +172,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
 
           {showCheckout && (
             <div className="mt-3 space-y-3 rounded-xl border border-white/10 bg-[#0B0F14] p-4">
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  disabled={quote.forcedEnterprise}
-                  onClick={() =>
-                    updateQuote(Math.min(devicesInput, commercial.familyMaxDevices || 5), 'family')
-                  }
-                  className={`flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                    quote.tier === 'family'
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'border border-white/10 bg-[#121821] text-slate-300'
-                  }`}
-                >
-                  <Home className="h-3.5 w-3.5" />
-                  <span>Familiar (até 5)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateQuote(Math.max(devicesInput, 6), 'enterprise')}
-                  className={`flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                    quote.tier === 'enterprise'
-                      ? 'bg-orange-500 text-slate-950'
-                      : 'border border-white/10 bg-[#121821] text-slate-300'
-                  }`}
-                >
-                  <Building2 className="h-3.5 w-3.5" />
-                  <span>Empresa (6+)</span>
-                </button>
-              </div>
+              
 
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs text-slate-300">
@@ -277,21 +249,56 @@ export const AccountModal: React.FC<AccountModalProps> = ({
             </div>
           )}
         </div>
+        <div className="mt-5 space-y-2.5 rounded-xl border border-white/10 bg-[#0B0F14] p-4">
+          <p className="text-xs font-semibold text-white">Como adicionar uma pessoa</p>
+          <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-slate-400">
+            <li>A pessoa instala o app no celular dela.</li>
+            <li>
+              Entra com o e-mail{' '}
+              <span className="font-mono text-slate-200">{account.email}</span> e a senha da conta.
+            </li>
+            <li>O aparelho entra sozinho enquanto houver vaga.</li>
+          </ol>
+          <div className="flex gap-2">
+            <a
+              href={`https://wa.me/?text=${encodeURIComponent(
+                `Instale o Everton Radio em ${window.location.origin} e entre com o e-mail ${account.email} e a senha que combinamos.`
+              )}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex flex-1 min-h-[38px] items-center justify-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+            >
+              <MessageCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>Convidar pelo WhatsApp</span>
+            </a>
+            <button
+              type="button"
+              onClick={() => void navigator.clipboard?.writeText(account.email)}
+              className="min-h-[38px] rounded-lg border border-white/10 bg-[#121821] px-3 text-xs font-semibold text-slate-200 cursor-pointer"
+            >
+              Copiar e-mail
+            </button>
+          </div>
+        </div>
+
 
         <div className="mt-5">
           <div className="flex items-center justify-between">
             <h4 className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
               <Smartphone className="h-4 w-4 text-slate-400" />
               <span>
-                Aparelhos Vinculados ({account.devices.length}/{account.maxDevices})
+                Pessoas e aparelhos ({account.devices.length}/{account.maxDevices})
               </span>
             </h4>
-            <span className="text-[11px] text-slate-500">Novos familiares requerem aprovação</span>
+            <span className="text-[11px] text-slate-500">
+              {Math.max(0, account.maxDevices - account.devices.length)} vaga(s) livre(s)
+            </span>
           </div>
 
           <div className="mt-2.5 divide-y divide-white/8 rounded-xl border border-white/10 bg-[#0B0F14]">
             {account.devices.map((dev) => {
               const isCurrent = dev.deviceId === currentDeviceId;
+              const dx = dev as typeof dev & {person?: string; online?: boolean};
               return (
                 <div
                   key={dev.deviceId}
@@ -300,18 +307,18 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="truncate text-xs font-medium text-white">
-                        {dev.label} {isCurrent ? '(Este aparelho)' : ''}
+                        {dx.person || dev.label} {isCurrent ? '(Você)' : ''}
                       </p>
                       <span
                         className={`text-[10px] font-semibold ${
                           dev.approved ? 'text-emerald-400' : 'text-amber-400'
                         }`}
                       >
-                        · {dev.approved ? 'Aprovado' : 'Aguardando aprovação'}
+                        · {!dev.approved ? 'Pausado pelo administrador' : dx.online ? 'Online' : 'Liberado'}
                       </span>
                     </div>
                     <p className="font-mono text-[11px] text-slate-500">
-                      {new Date(dev.lastSeenAt).toLocaleString('pt-BR')}
+                      {dev.label} · {new Date(dev.lastSeenAt).toLocaleString('pt-BR')}
                     </p>
                   </div>
                   {!isCurrent && (
@@ -319,7 +326,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                       type="button"
                       onClick={() => void onRemoveDevice(dev.deviceId)}
                       className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 text-slate-400 hover:border-red-500/40 hover:text-red-400 cursor-pointer"
-                      title="Desconectar este aparelho"
+                      title="Remover esta pessoa"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
