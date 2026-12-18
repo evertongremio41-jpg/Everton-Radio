@@ -3,7 +3,7 @@ services:
     name: everton-radio
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && npm run build
+    buildCommand: buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
