@@ -8,7 +8,7 @@ on:
       - '.github/workflows/build-apk.yml'
 
 env:
-  APP_URL: https://everton.ai.studio
+  APP_URL: https://everton-radio.onrender.com
   APP_ID: com.everton.radio
   APP_NAME: Everton Radio
 
@@ -33,7 +33,7 @@ jobs:
           cd apk
           echo '<!doctype html><html><body>Everton Radio</body></html>' > www/index.html
           npm init -y
-          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6
           cat > capacitor.config.json <<EOF
           {
             "appId": "$APP_ID",
@@ -50,7 +50,7 @@ jobs:
       - name: Liberar microfone no Android
         run: |
           cd apk
-          sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|&\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />|' android/app/src/main/AndroidManifest.xml
+          sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|&\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />|' android/app/src/main/AndroidManifest.xml
           grep "uses-permission" android/app/src/main/AndroidManifest.xml
 
       - name: Gerar APK
