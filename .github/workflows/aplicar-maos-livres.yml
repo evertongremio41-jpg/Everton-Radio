@@ -1,7 +1,8 @@
-name: Aplicar mãos-livres com Everton
+name: Ajuste 2 do mãos-livres
 
-# No modo mãos-livres, o app espera você dizer "Everton", avisa que está pronto
-# (toque + voz "Pronto para gravar"), grava a mensagem e volta a esperar.
+# Voz "Pronto para gravar" pelo sintetizador nativo do Android, aviso sonoro mais forte,
+# escuta do "Everton" mais estável e texto do que o app ouviu no topo.
+# Precisa que o workflow "Aplicar mãos-livres com Everton" já tenha rodado.
 # Se algum trecho não for encontrado, NADA é alterado e o log mostra qual foi.
 
 on:
@@ -9,7 +10,7 @@ on:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/aplicar-maos-livres.yml'
+      - '.github/workflows/aplicar-maos-livres-2.yml'
 
 permissions:
   contents: write
@@ -20,21 +21,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Aplicar o mãos-livres com Everton
+      - name: Aplicar o ajuste
         run: |
-          cat > /tmp/maos_livres.py <<'PYEOF'
+          cat > /tmp/maos_livres2.py <<'PYEOF'
           #!/usr/bin/env python3
-          """Modo maos-livres com o comando de voz "Everton".
+          """Ajuste 2 do maos-livres com "Everton".
 
-          Fluxo: o app fica ouvindo -> voce diz "Everton" -> toca um aviso e uma voz diz
-          "Pronto para gravar" -> voce fala a mensagem (envia sozinho ao parar de falar)
-          -> volta a esperar o "Everton".
+          - voz "Pronto para gravar" pelo sintetizador nativo do Android (o WebView nao fala)
+          - aviso sonoro de "pronto" mais forte (2 notas)
+          - escuta do "Everton" mais estavel (vigia que reinicia, reinicio mais rapido)
+          - mostra no topo o que o app ouviu, para saber se esta entendendo
+          - se o microfone demorar para liberar, tenta de novo em vez de sair do modo
 
           Se algum trecho nao for encontrado, NADA e alterado e o log mostra qual foi.
           Pode rodar mais de uma vez com seguranca.
           """
           import pathlib
-          import re
           import sys
 
           RAIZ = pathlib.Path('.')
@@ -44,7 +46,7 @@ jobs:
           NOVOS = {}
 
           NOVOS['src/audio/WakeWord.ts'] = r'''// Reconhece a palavra "Everton" para o modo maos-livres.
-          // No APK usa o plugin nativo de voz do Android; no navegador usa o reconhecimento do Chrome.
+          // No APK usa os plugins nativos de voz do Android; no navegador usa os recursos do Chrome.
 
           type NativeSpeech = {
             available(): Promise<{available: boolean}>;
@@ -56,10 +58,21 @@ jobs:
               popup?: boolean;
             }): Promise<unknown>;
             stop(): Promise<void>;
+            isListening?(): Promise<{listening: boolean}>;
             addListener(
               eventName: string,
               listener: (data: {matches?: string[]; status?: string}) => void
             ): Promise<{remove: () => Promise<void>}>;
+          };
+
+          type NativeTts = {
+            speak(options: {
+              text: string;
+              lang?: string;
+              rate?: number;
+              pitch?: number;
+              volume?: number;
+            }): Promise<void>;
           };
 
           type WebRecognition = {
@@ -82,7 +95,7 @@ jobs:
 
           type WebRecognitionCtor = new () => WebRecognition;
 
-          function nativeSpeech(): NativeSpeech | null {
+          function capacitorPlugin<T>(nome: string): T | null {
             if (typeof window === 'undefined') return null;
             const cap = (
               window as unknown as {
@@ -90,7 +103,15 @@ jobs:
               }
             ).Capacitor;
             if (!cap?.isNativePlatform?.()) return null;
-            return (cap.Plugins?.SpeechRecognition as NativeSpeech | undefined) || null;
+            return (cap.Plugins?.[nome] as T | undefined) || null;
+          }
+
+          function nativeSpeech(): NativeSpeech | null {
+            return capacitorPlugin<NativeSpeech>('SpeechRecognition');
+          }
+
+          function nativeTts(): NativeTts | null {
+            return capacitorPlugin<NativeTts>('TextToSpeech');
           }
 
           function webCtor(): WebRecognitionCtor | null {
@@ -116,8 +137,7 @@ jobs:
             return textos.some((t) => PADRAO_EVERTON.test(normalizar(t)));
           }
 
-          /** Fala "Pronto para gravar" com a voz do aparelho. Nunca trava: termina em no maximo 2,5 s. */
-          export function falarPronto(texto = 'Pronto para gravar'): Promise<void> {
+          function falarNoNavegador(texto: string): Promise<void> {
             return new Promise((resolve) => {
               try {
                 if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
@@ -138,21 +158,47 @@ jobs:
             });
           }
 
+          /** Fala "Pronto para gravar". No APK usa a voz nativa do Android. Nunca trava. */
+          export async function falarPronto(texto = 'Pronto para gravar'): Promise<void> {
+            const tts = nativeTts();
+            if (tts) {
+              try {
+                await Promise.race([
+                  tts.speak({text: texto, lang: 'pt-BR', rate: 1.0, pitch: 1.0, volume: 1.0}),
+                  new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
+                ]);
+                return;
+              } catch {
+                // tenta o outro jeito
+              }
+            }
+            await falarNoNavegador(texto);
+          }
+
           export class WakeWordListener {
             private active = false;
             private backend: 'native' | 'web' | null = null;
             private onWake: (() => void) | null = null;
             private onFail: ((motivo: string) => void) | null = null;
+            private onHeard: ((texto: string) => void) | null = null;
             private recWeb: WebRecognition | null = null;
             private nativeHandles: Array<{remove: () => Promise<void>}> = [];
             private restartTimer: number | null = null;
+            private watchdog: number | null = null;
             private falhasSeguidas = 0;
+            private ultimaParada: Promise<void> = Promise.resolve();
 
             /** Comeca a ouvir. Devolve 'ok' ou o motivo de nao ter conseguido. */
-            async start(opcoes: {onWake: () => void; onFail: (motivo: string) => void}): Promise<string> {
+            async start(opcoes: {
+              onWake: () => void;
+              onFail: (motivo: string) => void;
+              onHeard?: (texto: string) => void;
+            }): Promise<string> {
               this.stop();
+              await this.settle();
               this.onWake = opcoes.onWake;
               this.onFail = opcoes.onFail;
+              this.onHeard = opcoes.onHeard || null;
               this.falhasSeguidas = 0;
 
               const nativo = nativeSpeech();
@@ -180,6 +226,7 @@ jobs:
                   return 'Não consegui iniciar o reconhecimento de voz neste aparelho.';
                 }
                 void this.iniciarNativo();
+                this.iniciarVigia();
                 return 'ok';
               }
 
@@ -191,11 +238,23 @@ jobs:
               return 'ok';
             }
 
+            /** Espera o reconhecimento de voz soltar o microfone (ate 1,2 s). */
+            settle(): Promise<void> {
+              return Promise.race([
+                this.ultimaParada,
+                new Promise<void>((resolve) => window.setTimeout(resolve, 1200)),
+              ]);
+            }
+
             stop() {
               this.active = false;
               if (this.restartTimer) {
                 window.clearTimeout(this.restartTimer);
                 this.restartTimer = null;
+              }
+              if (this.watchdog) {
+                window.clearInterval(this.watchdog);
+                this.watchdog = null;
               }
               const rec = this.recWeb;
               this.recWeb = null;
@@ -217,13 +276,14 @@ jobs:
               });
               if (this.backend === 'native') {
                 const nativo = nativeSpeech();
-                if (nativo) void nativo.stop().catch(() => {});
+                if (nativo) this.ultimaParada = nativo.stop().catch(() => {});
               }
               this.backend = null;
             }
 
             private verificar(textos: string[]) {
               if (!this.active) return;
+              if (textos.length > 0 && textos[0]) this.onHeard?.(textos[0]);
               if (contemEverton(textos)) {
                 const aviso = this.onWake;
                 this.stop();
@@ -237,14 +297,30 @@ jobs:
               aviso?.(motivo);
             }
 
+            // a cada 2,5 s confere se ainda esta ouvindo; se nao, liga de novo
+            private iniciarVigia() {
+              if (this.watchdog) window.clearInterval(this.watchdog);
+              this.watchdog = window.setInterval(async () => {
+                if (!this.active || this.backend !== 'native' || this.restartTimer) return;
+                const nativo = nativeSpeech();
+                if (!nativo?.isListening) return;
+                try {
+                  const r = await nativo.isListening();
+                  if (!r.listening && this.active && !this.restartTimer) void this.iniciarNativo();
+                } catch {
+                  // ignore
+                }
+              }, 2500);
+            }
+
             private agendarReinicio() {
               if (!this.active || this.restartTimer) return;
               this.falhasSeguidas += 1;
-              if (this.falhasSeguidas > 6) {
+              if (this.falhasSeguidas > 8) {
                 this.falhar('Não consegui manter o reconhecimento de voz ligado.');
                 return;
               }
-              const espera = Math.min(4000, 250 * 2 ** (this.falhasSeguidas - 1));
+              const espera = Math.min(3000, 120 * 2 ** (this.falhasSeguidas - 1));
               this.restartTimer = window.setTimeout(() => {
                 this.restartTimer = null;
                 if (!this.active) return;
@@ -304,34 +380,27 @@ jobs:
           }
           '''
 
-          CODIGO_ENGINE = r'''  /** Solta o microfone (para o reconhecimento de voz poder usar). ensureMicrophone() abre de novo. */
-            public releaseMicrophone() {
-              this.isTransmitting = false;
-              if (this.voxHangoverTimer) {
-                window.clearTimeout(this.voxHangoverTimer);
-                this.voxHangoverTimer = null;
+          TOM_PRONTO = r'''    if (kind === 'ready') {
+                // aviso de "pronto": duas notas subindo, forte, direto na saida
+                [0, 0.16].forEach((offset, idx) => {
+                  const osc = ctx.createOscillator();
+                  const g = ctx.createGain();
+                  osc.type = 'sine';
+                  osc.frequency.setValueAtTime(idx === 0 ? 880 : 1320, now + offset);
+                  g.gain.setValueAtTime(0.0001, now + offset);
+                  g.gain.exponentialRampToValueAtTime(0.35, now + offset + 0.02);
+                  g.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.18);
+                  osc.connect(g);
+                  g.connect(ctx.destination);
+                  osc.start(now + offset);
+                  osc.stop(now + offset + 0.2);
+                });
+                return;
               }
-              this.voxActive = false;
-              if (this.processor) this.processor.onaudioprocess = null;
-              try {
-                this.processor?.disconnect();
-                this.compressor?.disconnect();
-                this.highPass?.disconnect();
-                this.micSource?.disconnect();
-              } catch {
-                // ignore
-              }
-              this.micStream?.getTracks().forEach((t) => t.stop());
-              this.micStream = null;
-              this.micSource = null;
-              this.highPass = null;
-              this.compressor = null;
-              this.processor = null;
-            }
 
-            public startTransmitCapture() {'''
+              if (kind === 'ptt-on') {'''
 
-          CODIGO_APP = r'''const handleChangePttMode = async (mode: PTTMode) => {
+          BLOCO_APP = r'''const handleChangePttMode = async (mode: PTTMode) => {
               if (isTransmitting) stopTx();
               setPttMode(mode);
               const engine = engineRef.current;
@@ -367,6 +436,7 @@ jobs:
               }
               wakeRef.current?.stop();
               setHandsFreeStage('off');
+              setHandsFreeHeard('');
             };
 
             // fica esperando a palavra "Everton" (com o microfone solto para o reconhecimento de voz)
@@ -380,12 +450,17 @@ jobs:
               }
               engine.setVoxConfig(false, voxThresholdRef.current);
               engine.releaseMicrophone();
+              // dá um tempinho para o Android liberar o microfone
+              await new Promise((resolve) => window.setTimeout(resolve, 350));
+              if (!handsFreeRef.current.active) return;
               if (!wakeRef.current) wakeRef.current = new WakeWordListener();
               hf.stage = 'waiting';
               setHandsFreeStage('waiting');
+              setHandsFreeHeard('');
               const resultado = await wakeRef.current.start({
                 onWake: () => void hfCtlRef.current.onWake(),
                 onFail: (motivo) => void hfCtlRef.current.fallback(motivo),
+                onHeard: (texto) => setHandsFreeHeard(texto.slice(-40)),
               });
               if (resultado !== 'ok') await fallbackToVolume(resultado);
             };
@@ -397,15 +472,19 @@ jobs:
               if (!hf.active || !engine) return;
               hf.stage = 'ready';
               setHandsFreeStage('ready');
-              void engine.playTone('ptt-on');
+              await wakeRef.current?.settle();
+              void engine.playTone('ready');
               await falarPronto();
               if (!handsFreeRef.current.active) return;
               await new Promise((resolve) => window.setTimeout(resolve, 250));
-              const ok = await engine.ensureMicrophone();
+              let ok = false;
+              for (let tentativa = 0; tentativa < 4 && !ok; tentativa++) {
+                ok = await engine.ensureMicrophone();
+                if (!ok) await new Promise((resolve) => window.setTimeout(resolve, 400));
+              }
               if (!ok) {
-                showToast('Não consegui abrir o microfone.');
-                stopHandsFree();
-                setPttMode('hold');
+                showToast('O microfone demorou para liberar. Diga "Everton" de novo.');
+                void startWaiting();
                 return;
               }
               // começa a transmitir quando você falar e envia sozinho ao parar de falar
@@ -465,16 +544,16 @@ jobs:
 
             '''
 
-          CHIP_JSX = r'''{pttMode === 'vox' && handsFreeStage !== 'off' && (
-                  <div className="fixed left-1/2 top-16 z-50 -translate-x-1/2 rounded-full border border-white/15 bg-[#1A222E]/95 px-4 py-2 text-xs font-semibold text-slate-100 shadow-xl backdrop-blur-md">
-                    {handsFreeStage === 'waiting' && 'Diga "Everton" para falar'}
-                    {handsFreeStage === 'ready' && 'Pronto! Pode falar'}
-                    {handsFreeStage === 'recording' && 'Gravando...'}
-                    {handsFreeStage === 'fallback' && 'Mãos-livres por volume'}
-                  </div>
-                )}
-
-                {/* Non-intrusive Toast Notification */}'''
+          CHIP_ESPERANDO = r'''{handsFreeStage === 'waiting' && (
+                      <>
+                        Diga "Everton" para falar
+                        {handsFreeHeard && (
+                          <span className="mt-0.5 block text-center text-[10px] font-normal text-slate-400">
+                            ouvi: {handsFreeHeard}
+                          </span>
+                        )}
+                      </>
+                    )}'''
 
 
           def ler(caminho):
@@ -511,57 +590,44 @@ jobs:
 
           print('> src/audio/BackgroundRadioEngine.ts')
           e = Arq('src/audio/BackgroundRadioEngine.ts')
-          e.trocar('  public startTransmitCapture() {', CODIGO_ENGINE, 'public releaseMicrophone()')
+          e.trocar(
+              "public async playTone(kind: 'ptt-on' | 'roger' | 'priority-alert' | 'incoming-start') {",
+              "public async playTone(\n    kind: 'ptt-on' | 'roger' | 'priority-alert' | 'incoming-start' | 'ready'\n  ) {",
+              "'incoming-start' | 'ready'",
+          )
+          e.trocar(
+              "if (this.muted && kind !== 'priority-alert') return;",
+              "if (this.muted && kind !== 'priority-alert' && kind !== 'ready') return;",
+              "kind !== 'priority-alert' && kind !== 'ready'",
+          )
+          e.trocar("    if (kind === 'ptt-on') {", TOM_PRONTO, "if (kind === 'ready') {")
 
           print('> src/App.tsx')
           a = Arq('src/App.tsx')
-          a.trocar(
-              "import {BackgroundRadioEngine} from './audio/BackgroundRadioEngine';",
-              "import {BackgroundRadioEngine} from './audio/BackgroundRadioEngine';\n"
-              "import {WakeWordListener, falarPronto} from './audio/WakeWord';",
-              "from './audio/WakeWord'",
-          )
-          a.trocar(
-              'const [muted, setMuted] = useState(false);',
-              'const [muted, setMuted] = useState(false);\n'
-              "  const [handsFreeStage, setHandsFreeStage] = useState<\n"
-              "    'off' | 'waiting' | 'ready' | 'recording' | 'fallback'\n"
-              "  >('off');",
-              'const [handsFreeStage, setHandsFreeStage]',
-          )
-          a.trocar(
-              'const userTokenRef = useRef(userToken);',
-              'const userTokenRef = useRef(userToken);\n'
-              '  const handsFreeRef = useRef<{\n'
-              '    active: boolean;\n'
-              "    stage: 'off' | 'waiting' | 'ready' | 'recording' | 'fallback';\n"
-              '    readyTimer: number | null;\n'
-              "  }>({active: false, stage: 'off', readyTimer: null});\n"
-              '  const wakeRef = useRef<WakeWordListener | null>(null);\n'
-              '  const voxThresholdRef = useRef(voxThreshold);\n'
-              '  voxThresholdRef.current = voxThreshold;\n'
-              '  const hfCtlRef = useRef<{\n'
-              '    startWaiting: () => Promise<void>;\n'
-              '    onWake: () => Promise<void>;\n'
-              '    fallback: (motivo: string) => Promise<void>;\n'
-              '  }>({\n'
-              '    startWaiting: async () => {},\n'
-              '    onWake: async () => {},\n'
-              '    fallback: async () => {},\n'
-              '  });',
-              'const handsFreeRef = useRef',
-          )
-          a.entre(
-              'const handleChangePttMode = async (mode: PTTMode) => {',
-              'const handleTogglePlayRecord = (rec: TransmissionRecord) => {',
-              CODIGO_APP,
-              'hfCtlRef.current = {startWaiting',
-          )
-          a.trocar(
-              '{/* Non-intrusive Toast Notification */}',
-              CHIP_JSX,
-              "Diga \"Everton\" para falar",
-          )
+          if 'hfCtlRef.current = {startWaiting' not in a.texto:
+              erros.append('src/App.tsx: o mãos-livres com "Everton" ainda não foi aplicado. Rode antes o workflow "Aplicar mãos-livres com Everton".')
+          else:
+              a.trocar(
+                  "const [handsFreeStage, setHandsFreeStage] = useState<\n"
+                  "    'off' | 'waiting' | 'ready' | 'recording' | 'fallback'\n"
+                  "  >('off');",
+                  "const [handsFreeStage, setHandsFreeStage] = useState<\n"
+                  "    'off' | 'waiting' | 'ready' | 'recording' | 'fallback'\n"
+                  "  >('off');\n"
+                  "  const [handsFreeHeard, setHandsFreeHeard] = useState('');",
+                  'setHandsFreeHeard] = useState',
+              )
+              a.entre(
+                  'const handleChangePttMode = async (mode: PTTMode) => {',
+                  'const handleTogglePlayRecord = (rec: TransmissionRecord) => {',
+                  BLOCO_APP,
+                  'setHandsFreeHeard(texto.slice(-40))',
+              )
+              a.trocar(
+                  "{handsFreeStage === 'waiting' && 'Diga \"Everton\" para falar'}",
+                  CHIP_ESPERANDO,
+                  'ouvi: {handsFreeHeard}',
+              )
 
           if erros:
               print('\nNAO FOI ALTERADO NADA. Problemas encontrados:')
@@ -577,7 +643,7 @@ jobs:
               destino.write_text(conteudo, encoding='utf-8')
           print('\nTudo aplicado com sucesso.')
           PYEOF
-          python3 /tmp/maos_livres.py
+          python3 /tmp/maos_livres2.py
 
       - name: Salvar no repositório
         run: |
@@ -588,5 +654,5 @@ jobs:
             echo "Nada para salvar."
             exit 0
           fi
-          git commit -m "Mãos-livres: comando de voz Everton, aviso de pronto para gravar"
+          git commit -m "Mãos-livres: voz nativa, aviso mais forte e escuta mais estável"
           git push
