@@ -635,6 +635,31 @@ export class BackgroundRadioEngine {
     }
   }
 
+  /** Solta o microfone (para o reconhecimento de voz poder usar). ensureMicrophone() abre de novo. */
+  public releaseMicrophone() {
+    this.isTransmitting = false;
+    if (this.voxHangoverTimer) {
+      window.clearTimeout(this.voxHangoverTimer);
+      this.voxHangoverTimer = null;
+    }
+    this.voxActive = false;
+    if (this.processor) this.processor.onaudioprocess = null;
+    try {
+      this.processor?.disconnect();
+      this.compressor?.disconnect();
+      this.highPass?.disconnect();
+      this.micSource?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.micStream?.getTracks().forEach((t) => t.stop());
+    this.micStream = null;
+    this.micSource = null;
+    this.highPass = null;
+    this.compressor = null;
+    this.processor = null;
+  }
+
   public startTransmitCapture() {
     this.seq = 0;
     this.isTransmitting = true;

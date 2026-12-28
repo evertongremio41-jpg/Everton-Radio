@@ -17,6 +17,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {BackgroundRadioEngine} from './audio/BackgroundRadioEngine';
+import {WakeWordListener, falarPronto} from './audio/WakeWord';
 import {AccountModal, formatRemainingTime} from './components/AccountModal';
 import {AdminPanel} from './components/AdminPanel';
 import {AuthGate} from './components/AuthGate';
@@ -197,6 +198,9 @@ export default function App() {
   const [rogerPreset, setRogerPreset] = useState<RogerBeepPreset>('classic');
   const [echoMode, setEchoMode] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [handsFreeStage, setHandsFreeStage] = useState<
+    'off' | 'waiting' | 'ready' | 'recording' | 'fallback'
+  >('off');
   const [volume, setVolume] = useState(0.92);
 
   const [isTransmitting, setIsTransmitting] = useState(false);
@@ -233,6 +237,23 @@ export default function App() {
   const myClientIdRef = useRef(myClientId);
   const pendingCreatedPinRef = useRef<{name: string; pin: string} | null>(null);
   const userTokenRef = useRef(userToken);
+  const handsFreeRef = useRef<{
+    active: boolean;
+    stage: 'off' | 'waiting' | 'ready' | 'recording' | 'fallback';
+    readyTimer: number | null;
+  }>({active: false, stage: 'off', readyTimer: null});
+  const wakeRef = useRef<WakeWordListener | null>(null);
+  const voxThresholdRef = useRef(voxThreshold);
+  voxThresholdRef.current = voxThreshold;
+  const hfCtlRef = useRef<{
+    startWaiting: () => Promise<void>;
+    onWake: () => Promise<void>;
+    fallback: (motivo: string) => Promise<void>;
+  }>({
+    startWaiting: async () => {},
+    onWake: async () => {},
+    fallback: async () => {},
+  });
 
   activeChannelIdRef.current = activeChannelId;
   channelsRef.current = channels;
@@ -1091,17 +1112,127 @@ export default function App() {
         activeChannel?.name || 'Canal Geral',
         activeChannel?.frequency || '462.5625'
       );
+      // abre o microfone uma vez só para o Android pedir a permissão
       const ok = await engine.ensureMicrophone();
       if (!ok) {
-        showToast('Autorize o microfone para usar o modo Mãos-Livres VOX.');
+        showToast('Autorize o microfone para usar o modo Mãos-Livres.');
         setPttMode('hold');
         return;
       }
-      engine.setVoxConfig(true, voxThreshold);
+      handsFreeRef.current.active = true;
+      await startWaiting();
     } else {
+      stopHandsFree();
       engine.setVoxConfig(false, voxThreshold);
     }
   };
+
+  // ---- Mãos-livres com o comando de voz "Everton" ----
+  const stopHandsFree = () => {
+    const hf = handsFreeRef.current;
+    hf.active = false;
+    hf.stage = 'off';
+    if (hf.readyTimer) {
+      window.clearTimeout(hf.readyTimer);
+      hf.readyTimer = null;
+    }
+    wakeRef.current?.stop();
+    setHandsFreeStage('off');
+  };
+
+  // fica esperando a palavra "Everton" (com o microfone solto para o reconhecimento de voz)
+  const startWaiting = async () => {
+    const hf = handsFreeRef.current;
+    const engine = engineRef.current;
+    if (!hf.active || !engine) return;
+    if (hf.readyTimer) {
+      window.clearTimeout(hf.readyTimer);
+      hf.readyTimer = null;
+    }
+    engine.setVoxConfig(false, voxThresholdRef.current);
+    engine.releaseMicrophone();
+    if (!wakeRef.current) wakeRef.current = new WakeWordListener();
+    hf.stage = 'waiting';
+    setHandsFreeStage('waiting');
+    const resultado = await wakeRef.current.start({
+      onWake: () => void hfCtlRef.current.onWake(),
+      onFail: (motivo) => void hfCtlRef.current.fallback(motivo),
+    });
+    if (resultado !== 'ok') await fallbackToVolume(resultado);
+  };
+
+  // ouviu "Everton": avisa que está pronto e abre a gravação
+  const onWakeWord = async () => {
+    const hf = handsFreeRef.current;
+    const engine = engineRef.current;
+    if (!hf.active || !engine) return;
+    hf.stage = 'ready';
+    setHandsFreeStage('ready');
+    void engine.playTone('ptt-on');
+    await falarPronto();
+    if (!handsFreeRef.current.active) return;
+    await new Promise((resolve) => window.setTimeout(resolve, 250));
+    const ok = await engine.ensureMicrophone();
+    if (!ok) {
+      showToast('Não consegui abrir o microfone.');
+      stopHandsFree();
+      setPttMode('hold');
+      return;
+    }
+    // começa a transmitir quando você falar e envia sozinho ao parar de falar
+    engine.setVoxConfig(true, voxThresholdRef.current);
+    hf.readyTimer = window.setTimeout(() => {
+      hf.readyTimer = null;
+      if (hf.active && hf.stage === 'ready') void startWaiting();
+    }, 8000);
+  };
+
+  // sem reconhecimento de voz no aparelho: usa o mãos-livres antigo, por volume
+  const fallbackToVolume = async (motivo: string) => {
+    const hf = handsFreeRef.current;
+    const engine = engineRef.current;
+    if (!hf.active || !engine) return;
+    wakeRef.current?.stop();
+    hf.stage = 'fallback';
+    setHandsFreeStage('fallback');
+    showToast(`${motivo} Usando o mãos-livres por volume.`);
+    const ok = await engine.ensureMicrophone();
+    if (ok) engine.setVoxConfig(true, voxThresholdRef.current);
+  };
+
+  hfCtlRef.current = {startWaiting, onWake: onWakeWord, fallback: fallbackToVolume};
+
+  useEffect(() => {
+    const hf = handsFreeRef.current;
+    if (!hf.active) return;
+    if (isTransmitting && hf.stage === 'ready') {
+      hf.stage = 'recording';
+      if (hf.readyTimer) {
+        window.clearTimeout(hf.readyTimer);
+        hf.readyTimer = null;
+      }
+      setHandsFreeStage('recording');
+    } else if (!isTransmitting && hf.stage === 'recording') {
+      window.setTimeout(() => {
+        if (handsFreeRef.current.active) void hfCtlRef.current.startWaiting();
+      }, 600);
+    }
+  }, [isTransmitting]);
+
+  // ao voltar do segundo plano, retoma a escuta do "Everton"
+  useEffect(() => {
+    const onVisible = () => {
+      const hf = handsFreeRef.current;
+      if (document.visibilityState === 'visible' && hf.active && hf.stage === 'waiting') {
+        void hfCtlRef.current.startWaiting();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      wakeRef.current?.stop();
+    };
+  }, []);
 
   const handleTogglePlayRecord = (rec: TransmissionRecord) => {
     const engine = engineRef.current;
@@ -1851,6 +1982,15 @@ export default function App() {
         <div className="fixed bottom-16 left-4 z-50 flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/15 px-3.5 py-2 text-xs font-medium text-amber-200 backdrop-blur-md lg:bottom-4">
           <WifiOff className="h-4 w-4 text-amber-400" />
           <span>Sem internet — aguardando reconexão automática</span>
+        </div>
+      )}
+
+      {pttMode === 'vox' && handsFreeStage !== 'off' && (
+        <div className="fixed left-1/2 top-16 z-50 -translate-x-1/2 rounded-full border border-white/15 bg-[#1A222E]/95 px-4 py-2 text-xs font-semibold text-slate-100 shadow-xl backdrop-blur-md">
+          {handsFreeStage === 'waiting' && 'Diga "Everton" para falar'}
+          {handsFreeStage === 'ready' && 'Pronto! Pode falar'}
+          {handsFreeStage === 'recording' && 'Gravando...'}
+          {handsFreeStage === 'fallback' && 'Mãos-livres por volume'}
         </div>
       )}
 
