@@ -27,13 +27,17 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Criar projeto Capacitor
         run: |
           mkdir -p apk/www
           cd apk
           echo '<!doctype html><html><body>Everton Radio</body></html>' > www/index.html
           npm init -y
-          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6 @capacitor-community/speech-recognition@6
           cat > capacitor.config.json <<EOF
           {
             "appId": "$APP_ID",
@@ -52,6 +56,83 @@ jobs:
           cd apk
           sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|&\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />|' android/app/src/main/AndroidManifest.xml
           grep "uses-permission" android/app/src/main/AndroidManifest.xml
+
+      - name: Liberar reconhecimento de voz
+        run: |
+          cd apk
+          python3 - <<'PYEOF'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          t = open(p, encoding='utf-8').read()
+          if 'android.speech.RecognitionService' not in t:
+              q = ('    <queries>\n        <intent>\n'
+                   '            <action android:name="android.speech.RecognitionService" />\n'
+                   '        </intent>\n    </queries>\n')
+              t = t.replace('</manifest>', q + '</manifest>')
+              open(p, 'w', encoding='utf-8').write(t)
+          print('Reconhecimento de voz liberado.')
+          PYEOF
+
+      - name: Aplicar ícone do app
+        run: |
+          pip install pillow
+          cat > /tmp/icone.py <<'PYEOF'
+          import os
+          import sys
+
+          from PIL import Image, ImageDraw
+
+          origem = 'public/logo-icon.png'
+          if not os.path.exists(origem):
+              print('Logo nao encontrada em public/logo-icon.png: mantendo o icone padrao do Android.')
+              sys.exit(0)
+
+          base = Image.open(origem).convert('RGB')
+          res = 'apk/android/app/src/main/res'
+          densidades = {
+              'mdpi': (48, 108),
+              'hdpi': (72, 162),
+              'xhdpi': (96, 216),
+              'xxhdpi': (144, 324),
+              'xxxhdpi': (192, 432),
+          }
+          for nome, (lado, lado_fg) in densidades.items():
+              pasta = f'{res}/mipmap-{nome}'
+              os.makedirs(pasta, exist_ok=True)
+              quadrado = base.resize((lado, lado), Image.LANCZOS)
+              quadrado.save(f'{pasta}/ic_launcher.png')
+              redondo = quadrado.convert('RGBA')
+              mascara = Image.new('L', (lado, lado), 0)
+              ImageDraw.Draw(mascara).ellipse((0, 0, lado - 1, lado - 1), fill=255)
+              redondo.putalpha(mascara)
+              redondo.save(f'{pasta}/ic_launcher_round.png')
+              # icone adaptativo: logo a 68% no centro, sobre fundo preto
+              fundo = Image.new('RGBA', (lado_fg, lado_fg), (0, 0, 0, 255))
+              miolo_lado = int(lado_fg * 0.68)
+              miolo = base.resize((miolo_lado, miolo_lado), Image.LANCZOS).convert('RGBA')
+              fundo.paste(miolo, ((lado_fg - miolo_lado) // 2, (lado_fg - miolo_lado) // 2))
+              fundo.save(f'{pasta}/ic_launcher_foreground.png')
+
+          os.makedirs(f'{res}/values', exist_ok=True)
+          with open(f'{res}/values/ic_launcher_background.xml', 'w', encoding='utf-8') as f:
+              f.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                  '    <color name="ic_launcher_background">#000000</color>\n</resources>\n'
+              )
+
+          adaptativo = (
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <background android:drawable="@color/ic_launcher_background"/>\n'
+              '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
+              '</adaptive-icon>\n'
+          )
+          os.makedirs(f'{res}/mipmap-anydpi-v26', exist_ok=True)
+          for arq in ('ic_launcher.xml', 'ic_launcher_round.xml'):
+              with open(f'{res}/mipmap-anydpi-v26/{arq}', 'w', encoding='utf-8') as f:
+                  f.write(adaptativo)
+          print('Icone do app aplicado.')
+          PYEOF
+          python3 /tmp/icone.py
 
       - name: Gerar APK
         run: |
