@@ -1264,9 +1264,10 @@ export default function App() {
       <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-white/8 bg-[#0E141B] px-4 sm:h-14 sm:px-6">
         <a
           href="/"
-          className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 sm:text-xl"
+          className="flex items-center gap-2 font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 sm:text-xl"
         >
-          Everton Radio
+          <img src="/logo-header.png" alt="" className="h-8 w-8 rounded-lg object-cover" />
+          <span>Everton Rádio</span>
         </a>
 
         <nav className="hidden items-center gap-6 text-sm font-medium md:flex">

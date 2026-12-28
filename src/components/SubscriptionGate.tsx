@@ -122,7 +122,10 @@ export const SubscriptionGate: React.FC<SubscriptionGateProps> = ({
   return (
     <div className="flex min-h-[100dvh] flex-col justify-between bg-[#0B0F14] px-4 py-8 text-slate-100">
       <div className="mx-auto flex w-full max-w-3xl items-center justify-between">
-        <span className="font-display text-xl font-bold text-white">Everton Radio</span>
+        <span className="flex items-center gap-2 font-display text-xl font-bold text-white">
+          <img src="/logo-header.png" alt="" className="h-8 w-8 rounded-lg object-cover" />
+          Everton Rádio
+        </span>
         <div className="flex items-center gap-2">
           <button
             type="button"
