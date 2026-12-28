@@ -1,0 +1,245 @@
+name: Aplicar logotipo
+
+# Pega a imagem do logo que você enviou para a pasta "public", gera os ícones do app
+# (site, instalação e Android) e troca o texto do topo pelo logo.
+# Seguro para rodar mais de uma vez.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'public/**'
+      - '*.png'
+      - '.github/workflows/aplicar-logo.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  logo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Gerar imagens e aplicar o logo
+        run: |
+          pip install pillow
+          cat > /tmp/logo.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Gera os icones do Everton Radio a partir do logotipo e coloca o logo no app.
+
+          - procura o logotipo em public/logo-original.png (ou o maior PNG quadrado enviado em public/ ou na raiz)
+          - gera: logo.png, logo-icon.png, logo-header.png, pwa-192x192.png, pwa-512x512.png,
+                  pwa-maskable-512x512.png, apple-touch-icon.png, icon.svg
+          - troca o texto "Everton Radio" do topo do app pelo logo
+          E seguro rodar mais de uma vez.
+          """
+          import base64
+          import glob
+          import io
+          import os
+          import pathlib
+          import re
+          import sys
+
+          from PIL import Image
+
+          PUB = pathlib.Path('public')
+          GERADOS = {
+              'logo.png',
+              'logo-icon.png',
+              'logo-header.png',
+              'pwa-192x192.png',
+              'pwa-512x512.png',
+              'pwa-maskable-512x512.png',
+              'apple-touch-icon.png',
+          }
+          # Recorte do radio (em fracao do tamanho da imagem original 1254x1254)
+          CAIXA_RADIO = (400 / 1254, 0.0, 1010 / 1254, 560 / 1254)
+
+
+          def achar_origem():
+              preferida = PUB / 'logo-original.png'
+              if preferida.exists():
+                  return str(preferida)
+              candidatos = []
+              for caminho in glob.glob('public/*.png') + glob.glob('*.png'):
+                  if os.path.basename(caminho) in GERADOS:
+                      continue
+                  try:
+                      w, h = Image.open(caminho).size
+                  except Exception:
+                      continue
+                  if min(w, h) >= 800 and abs(w - h) <= max(w, h) * 0.1:
+                      candidatos.append((w * h, caminho))
+              if not candidatos:
+                  return None
+              candidatos.sort(reverse=True)
+              return candidatos[0][1]
+
+
+          def quadrado_do_radio(img):
+              """Recorta o radio, esmaece a base (onde o texto cobria) e coloca num quadrado preto."""
+              w, h = img.size
+              caixa = (
+                  int(CAIXA_RADIO[0] * w),
+                  int(CAIXA_RADIO[1] * h),
+                  int(CAIXA_RADIO[2] * w),
+                  int(CAIXA_RADIO[3] * h),
+              )
+              recorte = img.crop(caixa).convert('RGB')
+              cw, ch = recorte.size
+              # esmaece os ultimos 14% para o preto, para a base do radio nao parecer cortada
+              faixa = int(ch * 0.14)
+              for y in range(ch - faixa, ch):
+                  fator = 1 - (y - (ch - faixa)) / faixa
+                  linha = recorte.crop((0, y, cw, y + 1)).point(lambda v, f=fator: int(v * f))
+                  recorte.paste(linha, (0, y))
+              lado = int(max(cw, ch) * 1.10)  # 5% de margem em cada lado
+              quadro = Image.new('RGB', (lado, lado), (0, 0, 0))
+              quadro.paste(recorte, ((lado - cw) // 2, (lado - ch) // 2))
+              return vinheta(quadro)
+
+
+          def vinheta(img):
+              """Escurece suavemente as bordas: some o que ficou cortado (pino do mapa, pessoas)
+              e deixa o radio em destaque, inclusive dentro do ícone redondo do Android."""
+              lado = img.size[0]
+              grad = Image.radial_gradient('L').resize((lado, lado), Image.BICUBIC)  # 0 no centro, 255 na borda
+              inicio = 150  # ate aqui fica 100% claro
+              mascara = grad.point(
+                  lambda g: 255 if g <= inicio else max(0, int(255 * (255 - g) / (255 - inicio)))
+              )
+              escuro = Image.new('RGB', (lado, lado), (0, 0, 0))
+              return Image.composite(img, escuro, mascara)
+
+
+          def com_margem(img, tamanho, ocupa):
+              """Coloca a imagem no centro de um quadrado preto ocupando a fracao 'ocupa'."""
+              fundo = Image.new('RGB', (tamanho, tamanho), (0, 0, 0))
+              lado = int(tamanho * ocupa)
+              miolo = img.resize((lado, lado), Image.LANCZOS)
+              fundo.paste(miolo, ((tamanho - lado) // 2, (tamanho - lado) // 2))
+              return fundo
+
+
+          def gerar_imagens(origem):
+              original = Image.open(origem).convert('RGB')
+              PUB.mkdir(exist_ok=True)
+              radio = quadrado_do_radio(original)
+
+              radio.resize((512, 512), Image.LANCZOS).save(PUB / 'logo-icon.png', optimize=True)
+              radio.resize((96, 96), Image.LANCZOS).save(PUB / 'logo-header.png', optimize=True)
+              com_margem(radio, 192, 1.0).save(PUB / 'pwa-192x192.png', optimize=True)
+              com_margem(radio, 512, 1.0).save(PUB / 'pwa-512x512.png', optimize=True)
+              com_margem(radio, 512, 0.70).save(PUB / 'pwa-maskable-512x512.png', optimize=True)
+              com_margem(radio, 180, 1.0).save(PUB / 'apple-touch-icon.png', optimize=True)
+
+              completo = original.copy()
+              completo.thumbnail((720, 720), Image.LANCZOS)
+              completo.save(PUB / 'logo.png', optimize=True)
+
+              # favicon: SVG com a imagem embutida (mantem o nome icon.svg que o index.html ja usa)
+              pequeno = radio.resize((128, 128), Image.LANCZOS)
+              buf = io.BytesIO()
+              pequeno.save(buf, format='PNG', optimize=True)
+              dados = base64.b64encode(buf.getvalue()).decode('ascii')
+              svg = (
+                  '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+                  'viewBox="0 0 128 128" width="128" height="128">'
+                  f'<image width="128" height="128" xlink:href="data:image/png;base64,{dados}"/></svg>\n'
+              )
+              (PUB / 'icon.svg').write_text(svg, encoding='utf-8')
+
+
+          # ---------------------------------------------------------------------------
+          # Troca do texto do topo pelo logo
+          # ---------------------------------------------------------------------------
+          avisos = []
+
+
+          def ler(caminho):
+              return pathlib.Path(caminho).read_text(encoding='utf-8').replace('\r\n', '\n')
+
+
+          def aplicar(caminho, padrao, novo, marca):
+              arq = pathlib.Path(caminho)
+              if not arq.exists():
+                  avisos.append(f'{caminho}: arquivo nao encontrado (pulei)')
+                  return
+              texto = ler(caminho)
+              if marca in texto:
+                  print(f'  ja aplicado em {caminho}')
+                  return
+              achados = list(re.finditer(padrao, texto, re.S))
+              if len(achados) != 1:
+                  avisos.append(f'{caminho}: trecho do topo achado {len(achados)}x (pulei; o logo nas imagens foi gerado)')
+                  return
+              m = achados[0]
+              arq.write_text(texto[:m.start()] + novo + texto[m.end():], encoding='utf-8')
+              print(f'  logo aplicado em {caminho}')
+
+
+          def trocar_topo():
+              aplicar(
+                  'src/App.tsx',
+                  r'<a\s+href="/"\s+className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 sm:text-xl"\s*>\s*Everton Radio\s*</a>',
+                  '<a\n'
+                  '          href="/"\n'
+                  '          className="flex items-center gap-2 font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 sm:text-xl"\n'
+                  '        >\n'
+                  '          <img src="/logo-header.png" alt="" className="h-8 w-8 rounded-lg object-cover" />\n'
+                  '          <span>Everton Rádio</span>\n'
+                  '        </a>',
+                  'src="/logo-header.png"',
+              )
+              aplicar(
+                  'src/components/SubscriptionGate.tsx',
+                  r'<span className="font-display text-xl font-bold text-white">Everton Radio</span>',
+                  '<span className="flex items-center gap-2 font-display text-xl font-bold text-white">\n'
+                  '          <img src="/logo-header.png" alt="" className="h-8 w-8 rounded-lg object-cover" />\n'
+                  '          Everton Rádio\n'
+                  '        </span>',
+                  'src="/logo-header.png"',
+              )
+
+
+          def main():
+              origem = achar_origem()
+              if not origem:
+                  print('NAO ACHEI O LOGOTIPO.')
+                  print('Envie a imagem do logo (PNG quadrado, pelo menos 800 px) para a pasta "public" do repositorio')
+                  print('(Add file > Upload files) e rode de novo.')
+                  sys.exit(1)
+              print(f'Logotipo encontrado: {origem}')
+              gerar_imagens(origem)
+              print('Imagens geradas em public/')
+              trocar_topo()
+              if avisos:
+                  print('\nAvisos:')
+                  for linha in avisos:
+                      print(' -', linha)
+              print('\nConcluido.')
+
+
+          if __name__ == '__main__':
+              main()
+          PYEOF
+          python3 /tmp/logo.py
+
+      - name: Salvar no repositório
+        run: |
+          git config user.name "Claude (automático)"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nada para salvar."
+            exit 0
+          fi
+          git commit -m "Logotipo: ícones do app e logo no topo"
+          git push
