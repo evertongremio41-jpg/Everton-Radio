@@ -37,7 +37,7 @@ jobs:
           cd apk
           echo '<!doctype html><html><body>Everton Radio</body></html>' > www/index.html
           npm init -y
-          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6 @capacitor-community/speech-recognition@6
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6 @capacitor-community/speech-recognition@6 @capacitor-community/text-to-speech@5
           cat > capacitor.config.json <<EOF
           {
             "appId": "$APP_ID",
@@ -57,19 +57,25 @@ jobs:
           sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|&\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />|' android/app/src/main/AndroidManifest.xml
           grep "uses-permission" android/app/src/main/AndroidManifest.xml
 
-      - name: Liberar reconhecimento de voz
+      - name: Liberar voz (reconhecimento e fala)
         run: |
           cd apk
           python3 - <<'PYEOF'
           p = 'android/app/src/main/AndroidManifest.xml'
           t = open(p, encoding='utf-8').read()
-          if 'android.speech.RecognitionService' not in t:
-              q = ('    <queries>\n        <intent>\n'
-                   '            <action android:name="android.speech.RecognitionService" />\n'
-                   '        </intent>\n    </queries>\n')
-              t = t.replace('</manifest>', q + '</manifest>')
+          acoes = [
+              'android.speech.RecognitionService',
+              'android.intent.action.TTS_SERVICE',
+          ]
+          faltam = [a for a in acoes if a not in t]
+          if faltam:
+              bloco = '    <queries>\n'
+              for a in faltam:
+                  bloco += '        <intent>\n            <action android:name="' + a + '" />\n        </intent>\n'
+              bloco += '    </queries>\n'
+              t = t.replace('</manifest>', bloco + '</manifest>')
               open(p, 'w', encoding='utf-8').write(t)
-          print('Reconhecimento de voz liberado.')
+          print('Voz liberada:', faltam or 'ja estava')
           PYEOF
 
       - name: Aplicar ícone do app
@@ -133,6 +139,382 @@ jobs:
           print('Icone do app aplicado.')
           PYEOF
           python3 /tmp/icone.py
+
+      - name: Ativar segundo plano nativo
+        run: |
+          cat > /tmp/segundo_plano_apk.py <<'PYEOF'
+          import os
+          import re
+          import sys
+
+          app_id = os.environ.get('APP_ID', 'com.everton.radio')
+          base = 'apk/android/app/src/main'
+          pasta_java = f"{base}/java/{app_id.replace('.', '/')}"
+          manifesto = f'{base}/AndroidManifest.xml'
+
+          if not os.path.isdir(pasta_java) or not os.path.exists(manifesto):
+              print(f'Projeto Android nao encontrado em {pasta_java}. Passo ignorado.')
+              sys.exit(1)
+
+          SERVICO = '''package __APP_ID__;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.net.wifi.WifiManager;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          /** Mantem o rádio vivo com a tela apagada: notificação fixa + travas de CPU e Wi-Fi. */
+          public class RadioForegroundService extends Service {
+            public static final String CHANNEL_ID = "radio_background";
+            public static final int NOTIFICATION_ID = 4711;
+            public static final String EXTRA_TITLE = "title";
+            public static final String EXTRA_TEXT = "text";
+            public static final String EXTRA_MICROPHONE = "microphone";
+
+            private PowerManager.WakeLock wakeLock;
+            private WifiManager.WifiLock wifiLock;
+
+            @Override
+            public IBinder onBind(Intent intent) {
+              return null;
+            }
+
+            @Override
+            public int onStartCommand(Intent intent, int flags, int startId) {
+              String titulo = "Everton Rádio";
+              String texto = "Rádio ativo em segundo plano";
+              boolean microfone = false;
+              if (intent != null) {
+                String t = intent.getStringExtra(EXTRA_TITLE);
+                String x = intent.getStringExtra(EXTRA_TEXT);
+                if (t != null && !t.isEmpty()) titulo = t;
+                if (x != null && !x.isEmpty()) texto = x;
+                microfone = intent.getBooleanExtra(EXTRA_MICROPHONE, false);
+              }
+              criarCanal();
+              Notification notificacao = montarNotificacao(titulo, texto);
+              boolean ok = promover(notificacao, microfone);
+              if (!ok && microfone) {
+                // o Android recusou o tipo "microfone": tenta só como reprodução de áudio
+                ok = promover(notificacao, false);
+              }
+              if (!ok) {
+                stopSelf();
+                return START_NOT_STICKY;
+              }
+              adquirirTravas();
+              return START_STICKY;
+            }
+
+            private boolean promover(Notification notificacao, boolean microfone) {
+              try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                  int tipo = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+                  if (microfone && Build.VERSION.SDK_INT >= 30) {
+                    tipo = tipo | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                  }
+                  startForeground(NOTIFICATION_ID, notificacao, tipo);
+                } else {
+                  startForeground(NOTIFICATION_ID, notificacao);
+                }
+                return true;
+              } catch (Exception e) {
+                return false;
+              }
+            }
+
+            private void criarCanal() {
+              if (Build.VERSION.SDK_INT >= 26) {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+                  NotificationChannel canal =
+                      new NotificationChannel(CHANNEL_ID, "Rádio em segundo plano", NotificationManager.IMPORTANCE_LOW);
+                  canal.setDescription("Mantém o rádio conectado com a tela desligada");
+                  canal.setShowBadge(false);
+                  nm.createNotificationChannel(canal);
+                }
+              }
+            }
+
+            private Notification montarNotificacao(String titulo, String texto) {
+              Notification.Builder b;
+              if (Build.VERSION.SDK_INT >= 26) {
+                b = new Notification.Builder(this, CHANNEL_ID);
+              } else {
+                b = new Notification.Builder(this);
+              }
+              b.setContentTitle(titulo);
+              b.setContentText(texto);
+              b.setSmallIcon(getApplicationInfo().icon);
+              b.setOngoing(true);
+              Intent abrir = getPackageManager().getLaunchIntentForPackage(getPackageName());
+              if (abrir != null) {
+                int marcas = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= 23) {
+                  marcas = marcas | PendingIntent.FLAG_IMMUTABLE;
+                }
+                b.setContentIntent(PendingIntent.getActivity(this, 0, abrir, marcas));
+              }
+              if (Build.VERSION.SDK_INT >= 31) {
+                b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+              }
+              return b.build();
+            }
+
+            private void adquirirTravas() {
+              try {
+                if (wakeLock == null) {
+                  PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                  if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EvertonRadio:servico");
+                    wakeLock.setReferenceCounted(false);
+                  }
+                }
+                if (wakeLock != null && !wakeLock.isHeld()) {
+                  wakeLock.acquire();
+                }
+                if (wifiLock == null) {
+                  WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                  if (wm != null) {
+                    int modo = WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    if (Build.VERSION.SDK_INT >= 29) {
+                      modo = WifiManager.WIFI_MODE_FULL_LOW_LATENCY;
+                    }
+                    wifiLock = wm.createWifiLock(modo, "EvertonRadio:wifi");
+                    wifiLock.setReferenceCounted(false);
+                  }
+                }
+                if (wifiLock != null && !wifiLock.isHeld()) {
+                  wifiLock.acquire();
+                }
+              } catch (Exception ignorada) {
+                // sem as travas o serviço continua, só fica menos firme
+              }
+            }
+
+            private void soltarTravas() {
+              try {
+                if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+              } catch (Exception ignorada) {
+                // ignore
+              }
+            }
+
+            @Override
+            public void onTaskRemoved(Intent rootIntent) {
+              // o usuário tirou o app dos recentes: encerra o serviço junto
+              soltarTravas();
+              stopSelf();
+              super.onTaskRemoved(rootIntent);
+            }
+
+            @Override
+            public void onDestroy() {
+              soltarTravas();
+              super.onDestroy();
+            }
+          }
+          '''
+
+          PLUGIN = '''package __APP_ID__;
+
+          import android.Manifest;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.webkit.WebView;
+
+          import androidx.core.content.ContextCompat;
+
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          /** Ponte entre o app (JavaScript) e o serviço de segundo plano do Android. */
+          @CapacitorPlugin(name = "RadioService")
+          public class RadioServicePlugin extends Plugin {
+            private boolean ativo = false;
+
+            @PluginMethod
+            public void start(PluginCall call) {
+              Context ctx = getContext();
+              boolean quer = Boolean.TRUE.equals(call.getBoolean("microphone", false));
+              boolean permitido =
+                  ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
+                      == PackageManager.PERMISSION_GRANTED;
+              Intent it = new Intent(ctx, RadioForegroundService.class);
+              it.putExtra(RadioForegroundService.EXTRA_TITLE, call.getString("title", "Everton Rádio"));
+              it.putExtra(RadioForegroundService.EXTRA_TEXT, call.getString("text", "Rádio ativo em segundo plano"));
+              it.putExtra(RadioForegroundService.EXTRA_MICROPHONE, quer && permitido);
+              try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                  ctx.startForegroundService(it);
+                } else {
+                  ctx.startService(it);
+                }
+                ativo = true;
+                acordarWebView();
+                JSObject r = new JSObject();
+                r.put("started", true);
+                call.resolve(r);
+              } catch (Exception e) {
+                call.reject("Nao consegui iniciar o servico de segundo plano: " + e.getMessage());
+              }
+            }
+
+            @PluginMethod
+            public void stop(PluginCall call) {
+              ativo = false;
+              try {
+                Context ctx = getContext();
+                ctx.stopService(new Intent(ctx, RadioForegroundService.class));
+              } catch (Exception ignorada) {
+                // ignore
+              }
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void batteryStatus(PluginCall call) {
+              boolean ignorando = true;
+              if (Build.VERSION.SDK_INT >= 23) {
+                Context ctx = getContext();
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                ignorando = pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+              }
+              JSObject r = new JSObject();
+              r.put("ignoring", ignorando);
+              call.resolve(r);
+            }
+
+            @PluginMethod
+            public void requestBatteryExemption(PluginCall call) {
+              Context ctx = getContext();
+              try {
+                Intent it = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                it.setData(Uri.parse("package:" + ctx.getPackageName()));
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(it);
+                call.resolve();
+              } catch (Exception e) {
+                try {
+                  Intent it2 = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                  it2.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  ctx.startActivity(it2);
+                  call.resolve();
+                } catch (Exception e2) {
+                  call.reject("Nao consegui abrir a tela de bateria.");
+                }
+              }
+            }
+
+            @Override
+            protected void handleOnPause() {
+              super.handleOnPause();
+              if (ativo) acordarWebView();
+            }
+
+            /** Impede o WebView de congelar o JavaScript quando a tela apaga. */
+            private void acordarWebView() {
+              if (getBridge() == null) return;
+              final WebView web = getBridge().getWebView();
+              if (web == null) return;
+              Handler h = new Handler(Looper.getMainLooper());
+              Runnable r =
+                  new Runnable() {
+                    @Override
+                    public void run() {
+                      try {
+                        web.dispatchWindowVisibilityChanged(View.VISIBLE);
+                        web.resumeTimers();
+                      } catch (Exception ignorada) {
+                        // ignore
+                      }
+                    }
+                  };
+              h.postDelayed(r, 500);
+              h.postDelayed(r, 2000);
+            }
+          }
+          '''
+
+          ATIVIDADE = '''package __APP_ID__;
+
+          import android.os.Bundle;
+
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(RadioServicePlugin.class);
+              super.onCreate(savedInstanceState);
+            }
+          }
+          '''
+
+          for nome, conteudo in (
+              ('RadioForegroundService.java', SERVICO),
+              ('RadioServicePlugin.java', PLUGIN),
+              ('MainActivity.java', ATIVIDADE),
+          ):
+              with open(f'{pasta_java}/{nome}', 'w', encoding='utf-8') as f:
+                  f.write(conteudo.replace('__APP_ID__', app_id))
+              print('Escrito:', nome)
+
+          with open(manifesto, encoding='utf-8') as f:
+              t = f.read()
+
+          permissoes = [
+              'android.permission.FOREGROUND_SERVICE',
+              'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+              'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+              'android.permission.WAKE_LOCK',
+              'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+              'android.permission.POST_NOTIFICATIONS',
+              'android.permission.RECORD_AUDIO',
+              'android.permission.MODIFY_AUDIO_SETTINGS',
+          ]
+          faltam = [p for p in permissoes if f'"{p}"' not in t]
+          if faltam:
+              bloco = ''.join(f'    <uses-permission android:name="{p}" />\n' for p in faltam)
+              t = t.replace('</manifest>', bloco + '</manifest>', 1)
+
+          if 'RadioForegroundService' not in t:
+              servico = (
+                  '        <service\n'
+                  '            android:name=".RadioForegroundService"\n'
+                  '            android:exported="false"\n'
+                  '            android:foregroundServiceType="mediaPlayback|microphone" />\n'
+              )
+              if '</application>' not in t:
+                  print('Manifesto sem </application>: nao consegui declarar o servico.')
+                  sys.exit(1)
+              t = t.replace('</application>', servico + '    </application>', 1)
+
+          with open(manifesto, 'w', encoding='utf-8') as f:
+              f.write(t)
+          print('Manifesto atualizado. Permissoes acrescentadas:', faltam or 'nenhuma')
+          PYEOF
+          python3 /tmp/segundo_plano_apk.py
 
       - name: Gerar APK
         run: |
