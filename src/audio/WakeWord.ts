@@ -1,5 +1,5 @@
 // Reconhece a palavra "Everton" para o modo maos-livres.
-// No APK usa o plugin nativo de voz do Android; no navegador usa o reconhecimento do Chrome.
+// No APK usa os plugins nativos de voz do Android; no navegador usa os recursos do Chrome.
 
 type NativeSpeech = {
   available(): Promise<{available: boolean}>;
@@ -11,10 +11,21 @@ type NativeSpeech = {
     popup?: boolean;
   }): Promise<unknown>;
   stop(): Promise<void>;
+  isListening?(): Promise<{listening: boolean}>;
   addListener(
     eventName: string,
     listener: (data: {matches?: string[]; status?: string}) => void
   ): Promise<{remove: () => Promise<void>}>;
+};
+
+type NativeTts = {
+  speak(options: {
+    text: string;
+    lang?: string;
+    rate?: number;
+    pitch?: number;
+    volume?: number;
+  }): Promise<void>;
 };
 
 type WebRecognition = {
@@ -37,7 +48,7 @@ type WebRecognition = {
 
 type WebRecognitionCtor = new () => WebRecognition;
 
-function nativeSpeech(): NativeSpeech | null {
+function capacitorPlugin<T>(nome: string): T | null {
   if (typeof window === 'undefined') return null;
   const cap = (
     window as unknown as {
@@ -45,7 +56,15 @@ function nativeSpeech(): NativeSpeech | null {
     }
   ).Capacitor;
   if (!cap?.isNativePlatform?.()) return null;
-  return (cap.Plugins?.SpeechRecognition as NativeSpeech | undefined) || null;
+  return (cap.Plugins?.[nome] as T | undefined) || null;
+}
+
+function nativeSpeech(): NativeSpeech | null {
+  return capacitorPlugin<NativeSpeech>('SpeechRecognition');
+}
+
+function nativeTts(): NativeTts | null {
+  return capacitorPlugin<NativeTts>('TextToSpeech');
 }
 
 function webCtor(): WebRecognitionCtor | null {
@@ -71,8 +90,7 @@ export function contemEverton(textos: string[]): boolean {
   return textos.some((t) => PADRAO_EVERTON.test(normalizar(t)));
 }
 
-/** Fala "Pronto para gravar" com a voz do aparelho. Nunca trava: termina em no maximo 2,5 s. */
-export function falarPronto(texto = 'Pronto para gravar'): Promise<void> {
+function falarNoNavegador(texto: string): Promise<void> {
   return new Promise((resolve) => {
     try {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
@@ -93,21 +111,47 @@ export function falarPronto(texto = 'Pronto para gravar'): Promise<void> {
   });
 }
 
+/** Fala "Pronto para gravar". No APK usa a voz nativa do Android. Nunca trava. */
+export async function falarPronto(texto = 'Pronto para gravar'): Promise<void> {
+  const tts = nativeTts();
+  if (tts) {
+    try {
+      await Promise.race([
+        tts.speak({text: texto, lang: 'pt-BR', rate: 1.0, pitch: 1.0, volume: 1.0}),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
+      ]);
+      return;
+    } catch {
+      // tenta o outro jeito
+    }
+  }
+  await falarNoNavegador(texto);
+}
+
 export class WakeWordListener {
   private active = false;
   private backend: 'native' | 'web' | null = null;
   private onWake: (() => void) | null = null;
   private onFail: ((motivo: string) => void) | null = null;
+  private onHeard: ((texto: string) => void) | null = null;
   private recWeb: WebRecognition | null = null;
   private nativeHandles: Array<{remove: () => Promise<void>}> = [];
   private restartTimer: number | null = null;
+  private watchdog: number | null = null;
   private falhasSeguidas = 0;
+  private ultimaParada: Promise<void> = Promise.resolve();
 
   /** Comeca a ouvir. Devolve 'ok' ou o motivo de nao ter conseguido. */
-  async start(opcoes: {onWake: () => void; onFail: (motivo: string) => void}): Promise<string> {
+  async start(opcoes: {
+    onWake: () => void;
+    onFail: (motivo: string) => void;
+    onHeard?: (texto: string) => void;
+  }): Promise<string> {
     this.stop();
+    await this.settle();
     this.onWake = opcoes.onWake;
     this.onFail = opcoes.onFail;
+    this.onHeard = opcoes.onHeard || null;
     this.falhasSeguidas = 0;
 
     const nativo = nativeSpeech();
@@ -135,6 +179,7 @@ export class WakeWordListener {
         return 'Não consegui iniciar o reconhecimento de voz neste aparelho.';
       }
       void this.iniciarNativo();
+      this.iniciarVigia();
       return 'ok';
     }
 
@@ -146,11 +191,23 @@ export class WakeWordListener {
     return 'ok';
   }
 
+  /** Espera o reconhecimento de voz soltar o microfone (ate 1,2 s). */
+  settle(): Promise<void> {
+    return Promise.race([
+      this.ultimaParada,
+      new Promise<void>((resolve) => window.setTimeout(resolve, 1200)),
+    ]);
+  }
+
   stop() {
     this.active = false;
     if (this.restartTimer) {
       window.clearTimeout(this.restartTimer);
       this.restartTimer = null;
+    }
+    if (this.watchdog) {
+      window.clearInterval(this.watchdog);
+      this.watchdog = null;
     }
     const rec = this.recWeb;
     this.recWeb = null;
@@ -172,13 +229,14 @@ export class WakeWordListener {
     });
     if (this.backend === 'native') {
       const nativo = nativeSpeech();
-      if (nativo) void nativo.stop().catch(() => {});
+      if (nativo) this.ultimaParada = nativo.stop().catch(() => {});
     }
     this.backend = null;
   }
 
   private verificar(textos: string[]) {
     if (!this.active) return;
+    if (textos.length > 0 && textos[0]) this.onHeard?.(textos[0]);
     if (contemEverton(textos)) {
       const aviso = this.onWake;
       this.stop();
@@ -192,14 +250,30 @@ export class WakeWordListener {
     aviso?.(motivo);
   }
 
+  // a cada 2,5 s confere se ainda esta ouvindo; se nao, liga de novo
+  private iniciarVigia() {
+    if (this.watchdog) window.clearInterval(this.watchdog);
+    this.watchdog = window.setInterval(async () => {
+      if (!this.active || this.backend !== 'native' || this.restartTimer) return;
+      const nativo = nativeSpeech();
+      if (!nativo?.isListening) return;
+      try {
+        const r = await nativo.isListening();
+        if (!r.listening && this.active && !this.restartTimer) void this.iniciarNativo();
+      } catch {
+        // ignore
+      }
+    }, 2500);
+  }
+
   private agendarReinicio() {
     if (!this.active || this.restartTimer) return;
     this.falhasSeguidas += 1;
-    if (this.falhasSeguidas > 6) {
+    if (this.falhasSeguidas > 8) {
       this.falhar('Não consegui manter o reconhecimento de voz ligado.');
       return;
     }
-    const espera = Math.min(4000, 250 * 2 ** (this.falhasSeguidas - 1));
+    const espera = Math.min(3000, 120 * 2 ** (this.falhasSeguidas - 1));
     this.restartTimer = window.setTimeout(() => {
       this.restartTimer = null;
       if (!this.active) return;

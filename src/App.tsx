@@ -201,6 +201,7 @@ export default function App() {
   const [handsFreeStage, setHandsFreeStage] = useState<
     'off' | 'waiting' | 'ready' | 'recording' | 'fallback'
   >('off');
+  const [handsFreeHeard, setHandsFreeHeard] = useState('');
   const [volume, setVolume] = useState(0.92);
 
   const [isTransmitting, setIsTransmitting] = useState(false);
@@ -1138,6 +1139,7 @@ export default function App() {
     }
     wakeRef.current?.stop();
     setHandsFreeStage('off');
+    setHandsFreeHeard('');
   };
 
   // fica esperando a palavra "Everton" (com o microfone solto para o reconhecimento de voz)
@@ -1151,12 +1153,17 @@ export default function App() {
     }
     engine.setVoxConfig(false, voxThresholdRef.current);
     engine.releaseMicrophone();
+    // dá um tempinho para o Android liberar o microfone
+    await new Promise((resolve) => window.setTimeout(resolve, 350));
+    if (!handsFreeRef.current.active) return;
     if (!wakeRef.current) wakeRef.current = new WakeWordListener();
     hf.stage = 'waiting';
     setHandsFreeStage('waiting');
+    setHandsFreeHeard('');
     const resultado = await wakeRef.current.start({
       onWake: () => void hfCtlRef.current.onWake(),
       onFail: (motivo) => void hfCtlRef.current.fallback(motivo),
+      onHeard: (texto) => setHandsFreeHeard(texto.slice(-40)),
     });
     if (resultado !== 'ok') await fallbackToVolume(resultado);
   };
@@ -1168,15 +1175,19 @@ export default function App() {
     if (!hf.active || !engine) return;
     hf.stage = 'ready';
     setHandsFreeStage('ready');
-    void engine.playTone('ptt-on');
+    await wakeRef.current?.settle();
+    void engine.playTone('ready');
     await falarPronto();
     if (!handsFreeRef.current.active) return;
     await new Promise((resolve) => window.setTimeout(resolve, 250));
-    const ok = await engine.ensureMicrophone();
+    let ok = false;
+    for (let tentativa = 0; tentativa < 4 && !ok; tentativa++) {
+      ok = await engine.ensureMicrophone();
+      if (!ok) await new Promise((resolve) => window.setTimeout(resolve, 400));
+    }
     if (!ok) {
-      showToast('Não consegui abrir o microfone.');
-      stopHandsFree();
-      setPttMode('hold');
+      showToast('O microfone demorou para liberar. Diga "Everton" de novo.');
+      void startWaiting();
       return;
     }
     // começa a transmitir quando você falar e envia sozinho ao parar de falar
@@ -1987,7 +1998,16 @@ export default function App() {
 
       {pttMode === 'vox' && handsFreeStage !== 'off' && (
         <div className="fixed left-1/2 top-16 z-50 -translate-x-1/2 rounded-full border border-white/15 bg-[#1A222E]/95 px-4 py-2 text-xs font-semibold text-slate-100 shadow-xl backdrop-blur-md">
-          {handsFreeStage === 'waiting' && 'Diga "Everton" para falar'}
+          {handsFreeStage === 'waiting' && (
+            <>
+              Diga "Everton" para falar
+              {handsFreeHeard && (
+                <span className="mt-0.5 block text-center text-[10px] font-normal text-slate-400">
+                  ouvi: {handsFreeHeard}
+                </span>
+              )}
+            </>
+          )}
           {handsFreeStage === 'ready' && 'Pronto! Pode falar'}
           {handsFreeStage === 'recording' && 'Gravando...'}
           {handsFreeStage === 'fallback' && 'Mãos-livres por volume'}

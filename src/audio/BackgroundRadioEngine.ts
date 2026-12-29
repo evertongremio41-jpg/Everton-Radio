@@ -703,12 +703,32 @@ export class BackgroundRadioEngine {
     this.nextPlayTime += buffer.duration;
   }
 
-  public async playTone(kind: 'ptt-on' | 'roger' | 'priority-alert' | 'incoming-start') {
-    if (this.muted && kind !== 'priority-alert') return;
+  public async playTone(
+    kind: 'ptt-on' | 'roger' | 'priority-alert' | 'incoming-start' | 'ready'
+  ) {
+    if (this.muted && kind !== 'priority-alert' && kind !== 'ready') return;
     const ctx = await this.ensureAudioContext();
     if (!this.outputGain) return;
 
     const now = ctx.currentTime;
+
+    if (kind === 'ready') {
+      // aviso de "pronto": duas notas subindo, forte, direto na saida
+      [0, 0.16].forEach((offset, idx) => {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(idx === 0 ? 880 : 1320, now + offset);
+        g.gain.setValueAtTime(0.0001, now + offset);
+        g.gain.exponentialRampToValueAtTime(0.35, now + offset + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.18);
+        osc.connect(g);
+        g.connect(ctx.destination);
+        osc.start(now + offset);
+        osc.stop(now + offset + 0.2);
+      });
+      return;
+    }
 
     if (kind === 'ptt-on') {
       const osc = ctx.createOscillator();
