@@ -17,6 +17,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {BackgroundRadioEngine} from './audio/BackgroundRadioEngine';
+import {iniciarSegundoPlano, pararSegundoPlano, pedirBateriaUmaVez} from './audio/BackgroundService';
 import {WakeWordListener, falarPronto} from './audio/WakeWord';
 import {AccountModal, formatRemainingTime} from './components/AccountModal';
 import {AdminPanel} from './components/AdminPanel';
@@ -1052,6 +1053,22 @@ export default function App() {
       serviceWorkerActive: swActive,
     };
   }, [readinessTick, swActive]);
+
+  // APK: mantém o rádio vivo com a tela apagada (serviço do Android)
+  const nomeCanalAtivo = activeChannel?.name;
+  const microfoneLiberado = backgroundReadiness.micPermission === 'granted';
+  useEffect(() => {
+    if (!isAccountActive) {
+      void pararSegundoPlano();
+      return;
+    }
+    void iniciarSegundoPlano({
+      text: nomeCanalAtivo ? `Canal: ${nomeCanalAtivo}` : 'Ouvindo o canal',
+      microphone: microfoneLiberado,
+    }).then((ok) => {
+      if (ok) void pedirBateriaUmaVez();
+    });
+  }, [isAccountActive, nomeCanalAtivo, microfoneLiberado]);
 
   const handleActivateBackgroundAll = async () => {
     const engine = engineRef.current;
