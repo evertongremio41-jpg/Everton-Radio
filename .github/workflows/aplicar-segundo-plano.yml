@@ -1,0 +1,179 @@
+name: Aplicar segundo plano
+
+# Liga o serviço de segundo plano do Android ao app: o rádio continua conectado com a tela
+# apagada (notificação fixa "Everton Rádio"). Pede uma vez a liberação da economia de bateria.
+# Se algum trecho não for encontrado, NADA é alterado e o log mostra qual foi.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/aplicar-segundo-plano.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  aplicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Aplicar o segundo plano no app
+        run: |
+          cat > /tmp/segundo_plano_js.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Liga o servico de segundo plano do Android ao app (APK).
+
+          - cria src/audio/BackgroundService.ts
+          - App.tsx: inicia o servico quando a conta esta ativa, atualiza o texto com o canal,
+            sobe para "microfone" quando a permissao existir e pede a isencao de bateria uma vez.
+          Se algum trecho nao for encontrado, NADA e alterado e o log mostra qual foi.
+          Pode rodar mais de uma vez com seguranca.
+          """
+          import pathlib
+          import sys
+
+          RAIZ = pathlib.Path('.')
+          erros = []
+
+          SERVICO_TS = r'''// Ponte com o servico de segundo plano do Android (so existe dentro do APK).
+
+          type RadioServicePlugin = {
+            start(options: {title?: string; text?: string; microphone?: boolean}): Promise<{started?: boolean}>;
+            stop(): Promise<void>;
+            batteryStatus(): Promise<{ignoring: boolean}>;
+            requestBatteryExemption(): Promise<void>;
+          };
+
+          function plugin(): RadioServicePlugin | null {
+            if (typeof window === 'undefined') return null;
+            const cap = (
+              window as unknown as {
+                Capacitor?: {isNativePlatform?: () => boolean; Plugins?: Record<string, unknown>};
+              }
+            ).Capacitor;
+            if (!cap?.isNativePlatform?.()) return null;
+            return (cap.Plugins?.RadioService as RadioServicePlugin | undefined) || null;
+          }
+
+          /** Liga (ou atualiza) o servico que mantem o radio vivo com a tela apagada. */
+          export async function iniciarSegundoPlano(opcoes: {
+            text?: string;
+            microphone?: boolean;
+          }): Promise<boolean> {
+            const p = plugin();
+            if (!p) return false;
+            try {
+              const r = await p.start({
+                title: 'Everton Rádio',
+                text: opcoes.text || 'Rádio ativo em segundo plano',
+                microphone: Boolean(opcoes.microphone),
+              });
+              return Boolean(r?.started);
+            } catch {
+              return false;
+            }
+          }
+
+          export async function pararSegundoPlano(): Promise<void> {
+            const p = plugin();
+            if (!p) return;
+            try {
+              await p.stop();
+            } catch {
+              // ignore
+            }
+          }
+
+          /** Pede ao Android, uma unica vez, para nao economizar bateria deste app. */
+          export async function pedirBateriaUmaVez(): Promise<void> {
+            const p = plugin();
+            if (!p) return;
+            try {
+              const chave = 'everton_radio_bateria_pedida';
+              if (localStorage.getItem(chave)) return;
+              localStorage.setItem(chave, '1');
+              const estado = await p.batteryStatus();
+              if (!estado.ignoring) await p.requestBatteryExemption();
+            } catch {
+              // ignore
+            }
+          }
+          '''
+
+          EFEITO = r'''// APK: mantém o rádio vivo com a tela apagada (serviço do Android)
+            const nomeCanalAtivo = activeChannel?.name;
+            const microfoneLiberado = backgroundReadiness.micPermission === 'granted';
+            useEffect(() => {
+              if (!isAccountActive) {
+                void pararSegundoPlano();
+                return;
+              }
+              void iniciarSegundoPlano({
+                text: nomeCanalAtivo ? `Canal: ${nomeCanalAtivo}` : 'Ouvindo o canal',
+                microphone: microfoneLiberado,
+              }).then((ok) => {
+                if (ok) void pedirBateriaUmaVez();
+              });
+            }, [isAccountActive, nomeCanalAtivo, microfoneLiberado]);
+
+            const handleActivateBackgroundAll = async () => {'''
+
+
+          def trocar(texto, antigo, novo, marca, caminho):
+              if marca in texto:
+                  print(f'  ja aplicado em {caminho}: {marca[:50]!r}')
+                  return texto
+              n = texto.count(antigo)
+              if n != 1:
+                  erros.append(f'{caminho}: trecho achado {n}x (esperado 1): {antigo[:80]!r}')
+                  return texto
+              return texto.replace(antigo, novo)
+
+
+          print('> src/App.tsx')
+          caminho = 'src/App.tsx'
+          app = (RAIZ / caminho).read_text(encoding='utf-8').replace('\r\n', '\n')
+          app = trocar(
+              app,
+              "import {BackgroundRadioEngine} from './audio/BackgroundRadioEngine';",
+              "import {BackgroundRadioEngine} from './audio/BackgroundRadioEngine';\n"
+              "import {iniciarSegundoPlano, pararSegundoPlano, pedirBateriaUmaVez} from './audio/BackgroundService';",
+              "from './audio/BackgroundService'",
+              caminho,
+          )
+          app = trocar(
+              app,
+              'const handleActivateBackgroundAll = async () => {',
+              EFEITO,
+              'iniciarSegundoPlano({',
+              caminho,
+          )
+
+          if erros:
+              print('\nNAO FOI ALTERADO NADA. Problemas encontrados:')
+              for linha in erros:
+                  print(' -', linha)
+              sys.exit(1)
+
+          (RAIZ / caminho).write_text(app, encoding='utf-8')
+          destino = RAIZ / 'src/audio/BackgroundService.ts'
+          destino.parent.mkdir(parents=True, exist_ok=True)
+          destino.write_text(SERVICO_TS, encoding='utf-8')
+          print('\nTudo aplicado com sucesso.')
+          PYEOF
+          python3 /tmp/segundo_plano_js.py
+
+      - name: Salvar no repositório
+        run: |
+          git config user.name "Claude (automático)"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nada para salvar."
+            exit 0
+          fi
+          git commit -m "Segundo plano: serviço do Android mantém o rádio vivo com a tela apagada"
+          git push
