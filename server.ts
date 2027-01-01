@@ -538,49 +538,90 @@ function registerAccountDevice(
 }
 
 function seedDefaultChannels() {
-  const defaults: Array<Omit<ChannelState, 'activeSpeaker' | 'createdAt' | 'hasPin'>> = [
-    {
-      id: 'geral',
-      name: 'Canal Geral',
-      clientLabel: 'Padrão',
-      description: 'Canal aberto para comunicação instantânea da rede Everton Radio',
-      frequency: '462.5625',
-      isSystem: true,
-    },
-    {
-      id: 'operacoes',
-      name: 'Operações',
-      clientLabel: 'Padrão',
-      description: 'Coordenação de equipes, rotas e despacho em tempo real',
-      frequency: '462.6125',
-    },
-    {
-      id: 'campo',
-      name: 'Equipe de Campo',
-      clientLabel: 'Padrão',
-      description: 'Comunicação tática externa com prioridade de segundo plano',
-      frequency: '462.6625',
-    },
-    {
-      id: 'urgencias',
-      name: 'Alerta Prioritário',
-      clientLabel: 'Padrão',
-      description: 'Canal dedicado para chamadas urgentes e avisos imediatos',
-      frequency: '462.7125',
-    },
-  ];
+  // Os canais padrão agora são criados por assinatura (ensureAccountChannels).
+}
 
+// Canais padrão: agora cada assinatura recebe os seus (isolados das outras).
+const DEFAULT_CHANNEL_DEFS = [
+  {
+    slug: 'geral',
+    name: 'Canal Geral',
+    description: 'Canal aberto para comunicação instantânea da sua equipe',
+    frequency: '462.5625',
+  },
+  {
+    slug: 'operacoes',
+    name: 'Operações',
+    description: 'Coordenação de equipes, rotas e despacho em tempo real',
+    frequency: '462.6125',
+  },
+  {
+    slug: 'campo',
+    name: 'Equipe de Campo',
+    description: 'Comunicação tática externa com prioridade de segundo plano',
+    frequency: '462.6625',
+  },
+  {
+    slug: 'urgencias',
+    name: 'Alerta Prioritário',
+    description: 'Canal dedicado para chamadas urgentes e avisos imediatos',
+    frequency: '462.7125',
+  },
+];
+
+function accountChannelId(accountId: string, slug: string): string {
+  return `${slug}__${accountId.replace(/^acc_/, '').replace(/[^a-zA-Z0-9]/g, '')}`;
+}
+
+/** Cria os canais padrão da assinatura, se ainda não existirem. */
+function ensureAccountChannels(account: StoredAccount): boolean {
+  let created = false;
   const now = Date.now();
-  for (const ch of defaults) {
-    channels.set(ch.id, {
-      ...ch,
+  for (const def of DEFAULT_CHANNEL_DEFS) {
+    const id = accountChannelId(account.id, def.slug);
+    if (channels.has(id)) continue;
+    channels.set(id, {
+      id,
+      name: def.name,
+      clientLabel: 'Padrão',
+      description: def.description,
+      frequency: def.frequency,
       hasPin: false,
       suspended: false,
+      isSystem: def.slug === 'geral',
+      ownerAccountId: account.id,
       createdAt: now,
       activeSpeaker: null,
     });
-    channelHistory.set(ch.id, []);
+    channelHistory.set(id, []);
+    created = true;
   }
+  if (created) savePersistedChannels();
+  return created;
+}
+
+/** Traduz "geral", "operacoes"... para o canal da própria assinatura. */
+function resolveChannelId(accountId: string | null, rawId: unknown): string {
+  const id = typeof rawId === 'string' ? rawId : '';
+  if (!accountId) return id;
+  const padrao = DEFAULT_CHANNEL_DEFS.find((d) => d.slug === id);
+  if (padrao) return accountChannelId(accountId, padrao.slug);
+  if (id && channels.has(id)) return id;
+  return accountChannelId(accountId, 'geral');
+}
+
+/** Remove os canais padrão antigos que eram compartilhados entre todos os clientes. */
+function removeLegacyGlobalDefaults() {
+  let changed = false;
+  for (const def of DEFAULT_CHANNEL_DEFS) {
+    const ch = channels.get(def.slug);
+    if (ch && !ch.ownerAccountId && !ch.isDirect) {
+      channels.delete(def.slug);
+      channelHistory.delete(def.slug);
+      changed = true;
+    }
+  }
+  if (changed) savePersistedChannels();
 }
 
 function loadPersistedChannels(raw: string | null) {
@@ -633,6 +674,7 @@ function savePersistedChannels() {
 const initialData = await initStorage();
 loadStore(initialData.store);
 loadPersistedChannels(initialData.channels);
+removeLegacyGlobalDefaults();
 if (!SESSION_SECRET) {
   SESSION_SECRET = initialData.secret?.trim() || '';
   if (!SESSION_SECRET) {
@@ -1647,12 +1689,12 @@ async function startServer() {
     for (const client of clients.values()) {
       client.monitoredChannelIds.delete(ch.id);
       if (client.activeChannelId === ch.id) {
-        client.activeChannelId = 'geral';
+        client.activeChannelId = resolveChannelId(client.accountId, 'geral');
         if (client.authenticated) {
           sendJson(client.ws, {
             type: 'channel:joined',
-            channelId: 'geral',
-            history: channelHistory.get('geral') ?? [],
+            channelId: client.activeChannelId,
+            history: channelHistory.get(client.activeChannelId) ?? [],
           });
         }
       }
@@ -1819,10 +1861,8 @@ async function startServer() {
         peer.accountId = account.id;
         peer.callsign = account.name;
 
-        const requestedChannel =
-          typeof msg.initialChannelId === 'string' && channels.has(msg.initialChannelId)
-            ? msg.initialChannelId
-            : 'geral';
+        ensureAccountChannels(account);
+        const requestedChannel = resolveChannelId(account.id, msg.initialChannelId);
         const ch = channels.get(requestedChannel);
         if (ch && (!ch.ownerAccountId || ch.ownerAccountId === account.id)) {
           if (requestedChannel !== 'geral') {
@@ -1902,7 +1942,7 @@ async function startServer() {
         }
 
         case 'channel:join': {
-          const channelId = String(msg.channelId || '');
+          const channelId = resolveChannelId(peer.accountId, msg.channelId || '');
           const pin = typeof msg.pin === 'string' ? msg.pin : undefined;
           const ch = channels.get(channelId);
           if (!ch) {
