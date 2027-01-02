@@ -249,6 +249,17 @@ export const AccountModal: React.FC<AccountModalProps> = ({
             </div>
           )}
         </div>
+        <div className="mt-5 flex items-center justify-between rounded-xl border border-white/10 bg-[#0B0F14] px-4 py-3 text-xs">
+          <span className="text-slate-300">Canais criados por você</span>
+          <span className="font-mono font-semibold text-white">
+            {((account as typeof account & {channelLimit?: number}).channelLimit ?? 0) === 0
+              ? 'não incluído no plano'
+              : `${(account as typeof account & {channelsUsed?: number}).channelsUsed ?? 0} de ${
+                  (account as typeof account & {channelLimit?: number}).channelLimit
+                }`}
+          </span>
+        </div>
+
         <div className="mt-5 space-y-2.5 rounded-xl border border-white/10 bg-[#0B0F14] p-4">
           <p className="text-xs font-semibold text-white">Como adicionar uma pessoa</p>
           <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-slate-400">

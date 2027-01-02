@@ -799,6 +799,11 @@ export default function App() {
             break;
           }
 
+          case 'error': {
+            showToast(String(msg.message || 'Não foi possível concluir a ação.'));
+            break;
+          }
+
           case 'channel:created': {
             const ch = msg.channel as RadioChannel | undefined;
             if (ch) {
@@ -810,6 +815,7 @@ export default function App() {
                 pendingCreatedPinRef.current = null;
               }
               showToast(`Canal "${ch.name}" criado e pronto para compartilhar!`);
+              void refreshSession();
             }
             break;
           }
@@ -1082,6 +1088,22 @@ export default function App() {
     setReadinessTick((t) => t + 1);
     showToast('Modo 2º Plano ativado — áudio e controles vinculados.');
   };
+
+  // Regra do plano: só abre o editor de canal se o plano permitir
+  useEffect(() => {
+    if (!editorModalOpen || editingChannel) return;
+    const conta = account as (PublicAccount & {channelLimit?: number; channelsUsed?: number}) | null;
+    if (!conta || conta.channelLimit === undefined) return;
+    const usados = conta.channelsUsed ?? 0;
+    if (usados >= conta.channelLimit) {
+      setEditorModalOpen(false);
+      showToast(
+        conta.channelLimit === 0
+          ? 'O plano básico (2 aparelhos) não permite criar canais. Aumente os aparelhos do plano.'
+          : `Seu plano permite ${conta.channelLimit} canal(is) criado(s) por você e você já usa ${usados}.`
+      );
+    }
+  }, [editorModalOpen]);
 
   const handleSelectChannel = (ch: RadioChannel) => {
     if (ch.suspended) {

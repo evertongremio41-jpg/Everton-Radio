@@ -459,6 +459,8 @@ function serializeAccount(account: StoredAccount) {
         ? account.monthlyPrice
         : fallbackQuote.monthlyPrice,
     manuallyBlocked: account.manuallyBlocked,
+    channelLimit: channelLimitForDevices(fallbackQuote.devices),
+    channelsUsed: countCustomChannels(account.id),
     blockedReason: account.blockedReason,
     devices: account.devices.map((d) => ({
       ...d,
@@ -622,6 +624,19 @@ function removeLegacyGlobalDefaults() {
     }
   }
   if (changed) savePersistedChannels();
+}
+
+/** Regra do plano: 2 aparelhos (básico) = 0 canais; a partir de 3, 1 canal a cada 2 aparelhos. */
+function channelLimitForDevices(devices: number): number {
+  return Math.max(0, Math.floor((Math.max(2, devices) - 1) / 2));
+}
+
+/** Quantos canais a assinatura criou (os 4 padrão não contam). */
+function countCustomChannels(accountId: string): number {
+  const padroes = new Set(DEFAULT_CHANNEL_DEFS.map((d) => accountChannelId(accountId, d.slug)));
+  return Array.from(channels.values()).filter(
+    (c) => c.ownerAccountId === accountId && !c.isDirect && !padroes.has(c.id)
+  ).length;
 }
 
 function loadPersistedChannels(raw: string | null) {
@@ -2016,6 +2031,19 @@ async function startServer() {
           const autoJoin = msg.autoJoin !== false;
 
           if (!name) return;
+
+          const limiteCanais = channelLimitForDevices(peerAccount.maxDevices);
+          const canaisUsados = countCustomChannels(peerAccount.id);
+          if (canaisUsados >= limiteCanais) {
+            sendJson(ws, {
+              type: 'error',
+              message:
+                limiteCanais === 0
+                  ? 'O plano básico (2 aparelhos) não permite criar canais. Aumente o número de aparelhos do plano.'
+                  : `Seu plano permite ${limiteCanais} canal(is) criado(s) por você e você já usa ${canaisUsados}. Aumente o plano para criar mais.`,
+            });
+            return;
+          }
 
           const id = generateSlug(name);
           const freqNum =
