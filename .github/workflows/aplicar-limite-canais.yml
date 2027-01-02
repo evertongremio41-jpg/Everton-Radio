@@ -1,0 +1,223 @@
+name: Aplicar limite de canais por plano
+
+# Regra: plano básico (2 aparelhos) não cria canais; a partir de 3 aparelhos, 1 canal a cada
+# 2 aparelhos (3-4 = 1, 5-6 = 2, 7-8 = 3...). Os 4 canais padrão não contam.
+# Precisa que o workflow "Aplicar canais isolados" já tenha rodado.
+# Se algum trecho obrigatório não for encontrado, NADA é alterado e o log mostra qual foi.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/aplicar-limite-canais.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  aplicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Aplicar o limite de canais
+        run: |
+          cat > /tmp/limite_canais.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Limite de canais por plano.
+
+          Regra: plano basico (2 aparelhos) nao cria canais; a partir de 3 aparelhos, 1 canal a cada
+          2 aparelhos (3-4 = 1, 5-6 = 2, 7-8 = 3 ...). Os 4 canais padrao nao contam.
+          - servidor: recusa a criacao acima do limite e informa o limite na conta
+          - app: mostra o motivo (aviso na tela) e quanto a assinatura ja usou
+          Se algum trecho obrigatorio nao for encontrado, NADA e alterado e o log mostra qual foi.
+          Pode rodar mais de uma vez com seguranca.
+          """
+          import pathlib
+          import re
+          import sys
+
+          RAIZ = pathlib.Path('.')
+          erros = []
+          avisos = []
+
+          AUXILIARES = r'''/** Regra do plano: 2 aparelhos (básico) = 0 canais; a partir de 3, 1 canal a cada 2 aparelhos. */
+          function channelLimitForDevices(devices: number): number {
+            return Math.max(0, Math.floor((Math.max(2, devices) - 1) / 2));
+          }
+
+          /** Quantos canais a assinatura criou (os 4 padrão não contam). */
+          function countCustomChannels(accountId: string): number {
+            const padroes = new Set(DEFAULT_CHANNEL_DEFS.map((d) => accountChannelId(accountId, d.slug)));
+            return Array.from(channels.values()).filter(
+              (c) => c.ownerAccountId === accountId && !c.isDirect && !padroes.has(c.id)
+            ).length;
+          }
+
+          '''
+
+          BLOQUEIO_CRIAR = r'''if (!name) return;
+
+                    const limiteCanais = channelLimitForDevices(peerAccount.maxDevices);
+                    const canaisUsados = countCustomChannels(peerAccount.id);
+                    if (canaisUsados >= limiteCanais) {
+                      sendJson(ws, {
+                        type: 'error',
+                        message:
+                          limiteCanais === 0
+                            ? 'O plano básico (2 aparelhos) não permite criar canais. Aumente o número de aparelhos do plano.'
+                            : `Seu plano permite ${limiteCanais} canal(is) criado(s) por você e você já usa ${canaisUsados}. Aumente o plano para criar mais.`,
+                      });
+                      return;
+                    }
+
+                    const id = generateSlug(name);'''
+
+          CASO_ERRO = r'''case 'error': {
+                      showToast(String(msg.message || 'Não foi possível concluir a ação.'));
+                      break;
+                    }
+
+                    case 'channel:created': {'''
+
+          EFEITO_EDITOR = r'''// Regra do plano: só abre o editor de canal se o plano permitir
+            useEffect(() => {
+              if (!editorModalOpen || editingChannel) return;
+              const conta = account as (PublicAccount & {channelLimit?: number; channelsUsed?: number}) | null;
+              if (!conta || conta.channelLimit === undefined) return;
+              const usados = conta.channelsUsed ?? 0;
+              if (usados >= conta.channelLimit) {
+                setEditorModalOpen(false);
+                showToast(
+                  conta.channelLimit === 0
+                    ? 'O plano básico (2 aparelhos) não permite criar canais. Aumente os aparelhos do plano.'
+                    : `Seu plano permite ${conta.channelLimit} canal(is) criado(s) por você e você já usa ${usados}.`
+                );
+              }
+            }, [editorModalOpen]);
+
+            const handleSelectChannel = (ch: RadioChannel) => {'''
+
+          CARTAO_CANAIS = r'''<div className="mt-5 flex items-center justify-between rounded-xl border border-white/10 bg-[#0B0F14] px-4 py-3 text-xs">
+                    <span className="text-slate-300">Canais criados por você</span>
+                    <span className="font-mono font-semibold text-white">
+                      {((account as typeof account & {channelLimit?: number}).channelLimit ?? 0) === 0
+                        ? 'não incluído no plano'
+                        : `${(account as typeof account & {channelsUsed?: number}).channelsUsed ?? 0} de ${
+                            (account as typeof account & {channelLimit?: number}).channelLimit
+                          }`}
+                    </span>
+                  </div>
+
+                  '''
+
+
+          class Arq:
+              def __init__(self, caminho):
+                  self.caminho = caminho
+                  self.existe = (RAIZ / caminho).exists()
+                  self.texto = (RAIZ / caminho).read_text(encoding='utf-8').replace('\r\n', '\n') if self.existe else ''
+
+              def trocar(self, antigo, novo, marca, opcional=False):
+                  if marca in self.texto:
+                      print(f'  ja aplicado: {marca[:60]!r}')
+                      return
+                  n = self.texto.count(antigo)
+                  if n != 1:
+                      (avisos if opcional else erros).append(f'{self.caminho}: trecho achado {n}x (esperado 1): {antigo[:80]!r}')
+                      return
+                  self.texto = self.texto.replace(antigo, novo)
+
+              def regex(self, padrao, novo, marca, opcional=False):
+                  if marca in self.texto:
+                      print(f'  ja aplicado: {marca[:60]!r}')
+                      return
+                  achados = list(re.finditer(padrao, self.texto, re.S))
+                  if len(achados) != 1:
+                      (avisos if opcional else erros).append(f'{self.caminho}: regex achou {len(achados)}x (esperado 1): {padrao[:80]!r}')
+                      return
+                  m = achados[0]
+                  texto_novo = novo(m) if callable(novo) else novo
+                  self.texto = self.texto[:m.start()] + texto_novo + self.texto[m.end():]
+
+
+          print('> server.ts')
+          s = Arq('server.ts')
+          if 'function ensureAccountChannels(' not in s.texto:
+              print('PARADO: rode antes o workflow "Aplicar canais isolados". Nada foi alterado.')
+              sys.exit(1)
+
+          s.trocar(
+              'function loadPersistedChannels(',
+              AUXILIARES + 'function loadPersistedChannels(',
+              'function channelLimitForDevices(',
+          )
+          s.regex(
+              r'if \(!name\) return;\s*const id = generateSlug\(name\);',
+              BLOQUEIO_CRIAR,
+              'const limiteCanais = channelLimitForDevices',
+          )
+          s.trocar(
+              '    manuallyBlocked: account.manuallyBlocked,',
+              '    manuallyBlocked: account.manuallyBlocked,\n'
+              '    channelLimit: channelLimitForDevices(fallbackQuote.devices),\n'
+              '    channelsUsed: countCustomChannels(account.id),',
+              'channelLimit: channelLimitForDevices(fallbackQuote.devices)',
+          )
+
+          print('> src/App.tsx')
+          a = Arq('src/App.tsx')
+          a.trocar("case 'channel:created': {", CASO_ERRO, "case 'error': {")
+          a.regex(
+              r'showToast\(`Canal "\$\{ch\.name\}" criado e pronto para compartilhar!`\);',
+              lambda m: m.group(0) + '\n              void refreshSession();',
+              'pronto para compartilhar!`);\n              void refreshSession();',
+          )
+          a.trocar(
+              'const handleSelectChannel = (ch: RadioChannel) => {',
+              EFEITO_EDITOR,
+              'Regra do plano: só abre o editor de canal',
+          )
+
+          print('> src/components/AccountModal.tsx')
+          m = Arq('src/components/AccountModal.tsx')
+          if not m.existe:
+              avisos.append('src/components/AccountModal.tsx nao encontrado (pulei o contador de canais)')
+          else:
+              m.regex(
+                  r'<div className="mt-5 space-y-2\.5 rounded-xl border border-white/10 bg-\[#0B0F14\] p-4">\s*<p className="text-xs font-semibold text-white">Como adicionar uma pessoa</p>',
+                  lambda mt: CARTAO_CANAIS + mt.group(0),
+                  'Canais criados por você',
+                  opcional=True,
+              )
+
+          if erros:
+              print('\nNAO FOI ALTERADO NADA. Problemas encontrados:')
+              for linha in erros:
+                  print(' -', linha)
+              sys.exit(1)
+
+          (RAIZ / s.caminho).write_text(s.texto, encoding='utf-8')
+          (RAIZ / a.caminho).write_text(a.texto, encoding='utf-8')
+          if m.existe:
+              (RAIZ / m.caminho).write_text(m.texto, encoding='utf-8')
+          if avisos:
+              print('\nAvisos (nao impedem o resto):')
+              for linha in avisos:
+                  print(' -', linha)
+          print('\nTudo aplicado com sucesso.')
+          PYEOF
+          python3 /tmp/limite_canais.py
+
+      - name: Salvar no repositório
+        run: |
+          git config user.name "Claude (automático)"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nada para salvar."
+            exit 0
+          fi
+          git commit -m "Limite de canais por plano"
+          git push
